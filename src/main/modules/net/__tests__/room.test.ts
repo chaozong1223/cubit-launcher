@@ -867,6 +867,47 @@ describe('RoomService WAN endpoint and settings', () => {
     expect(peers).toEqual(['tcp://203.0.113.9:11010', 'tcp://10.255.255.1:11010'])
   })
 
+  it('tries every relay endpoint in the invite, not only the first one', async () => {
+    const peers: string[] = []
+    const refusing: TunnelPort = {
+      ensureInstalled: async () => undefined,
+      startHost: async () => ({
+        pid: null,
+        rpcPort: 1,
+        peerPort: null,
+        localWorldPort: null,
+        localControlPort: null,
+      }),
+      startMember: async (input) => {
+        peers.push(input.peer)
+        throw new LinkError('TUNNEL_START_FAILED', 'no route')
+      },
+      addPortForward: async () => undefined,
+      stop: async () => undefined,
+    }
+    const identity = createRoomIdentity({
+      hostName: 'host',
+      mcVersion: '1.20.1',
+      loader: 'vanilla',
+      maxMembers: 4,
+    })
+    const issued = issueTicket({
+      identity,
+      endpoints: [
+        { kind: 'relay', host: 'relay-one.example', port: 11010 },
+        { kind: 'relay', host: 'relay-two.example', port: 11010 },
+      ],
+      tunnel: { ...tunnel, peerPort: null, worldPort: null, lanControlPort: null, controlPort: 25998 },
+      ttlSeconds: 60,
+    })
+    const member = makeRoom({ tunnel: refusing })
+    await member.join({ ticket: issued.ticket, instanceId: null })
+    expect(peers).toEqual([
+      'tcp://relay-one.example:11010',
+      'tcp://relay-two.example:11010',
+    ])
+  })
+
   it('retries the control handshake while the sidecar is still opening its port-forward', async () => {
     const identity = createRoomIdentity({
       hostName: 'host',

@@ -1349,8 +1349,12 @@ export class RoomService {
         push(`tcp://${lan.host}:${payload.tunnel.peerPort}`, 'lan')
       }
     }
-    const relay = payload.endpoints.find((endpoint) => endpoint.kind === 'relay')
-    if (relay) push(`tcp://${relay.host}:${relay.port}`, 'relay')
+    // Try every relay endpoint in the invite, not just the first: discovery
+    // plus user-configured relays can yield several, and a relay that is
+    // unreachable from the member's network must not hide a working one.
+    for (const relay of payload.endpoints) {
+      if (relay.kind === 'relay') push(`tcp://${relay.host}:${relay.port}`, 'relay')
+    }
     for (const configured of this.relayTicketEndpoints()) {
       push(`tcp://${configured.host}:${configured.port}`, 'relay')
     }
