@@ -65,10 +65,11 @@ function TunnelBadge({ room }: { room: RoomInfo }) {
   return <Badge tone={tone} dot>{tunnel.state}{tunnel.relay ? ' · 中继' : ''}</Badge>
 }
 
-function RoomView({ room, isHost, onCopy, onLeave, onEnter, busy, enterLabel, publicEndpoint, relayCount }: {
+function RoomView({ room, isHost, onCopyTicket, onCopyCode, onLeave, onEnter, busy, enterLabel, publicEndpoint, relayCount }: {
   room: RoomInfo
   isHost: boolean
-  onCopy: () => void
+  onCopyTicket: () => void
+  onCopyCode: () => void
   onLeave: () => void
   onEnter: () => void
   busy: boolean
@@ -93,13 +94,16 @@ function RoomView({ room, isHost, onCopy, onLeave, onEnter, busy, enterLabel, pu
 
         <div className="invite-box">
           <div>
-            <div className="invite-box__label">房间码</div>
+            <div className="invite-box__label">6 位短码 · 仅同一局域网</div>
             <div className="invite-code">{room.code}</div>
             <div className="invite-box__hint">
-              {room.invite} · 有效期至 {room.expiresAt ? new Date(room.expiresAt).toLocaleString('zh-CN') : '长期'}
+              同局域网好友在「加入房间」输入这 6 位码；跨网请复制完整邀请码（形如 MCL1.… · 有效期至 {room.expiresAt ? new Date(room.expiresAt).toLocaleString('zh-CN') : '长期'}）
             </div>
           </div>
-          <Button variant="primary" icon="copy" onClick={onCopy}>复制房间码</Button>
+          <div className="row gap-8" style={{ flexWrap: 'wrap' }}>
+            <Button variant="secondary" icon="copy" onClick={onCopyCode}>复制 6 位短码</Button>
+            <Button variant="primary" icon="copy" onClick={onCopyTicket}>复制完整邀请码</Button>
+          </div>
         </div>
 
         <div className="nw-room-meta">
@@ -114,7 +118,7 @@ function RoomView({ room, isHost, onCopy, onLeave, onEnter, busy, enterLabel, pu
             <Badge tone="outline">{TRANSPORT_LABEL[room.transport]}</Badge>
           </div>
           {room.members.length === 0 ? (
-            <EmptyState icon="user" title="还没有成员" description="把房间码发给朋友；加入后会显示真实成员与网络信息。" />
+            <EmptyState icon="user" title="还没有成员" description="把 6 位短码（同局域网）或完整邀请码（跨网）发给朋友；加入后会显示真实成员与网络信息。" />
           ) : (
             <div className="nw-member-list">
               {room.members.map((member) => (
@@ -148,7 +152,7 @@ function RoomView({ room, isHost, onCopy, onLeave, onEnter, busy, enterLabel, pu
 
         <div className="room-actions">
           <Button variant="primary" size="lg" icon="play" onClick={onEnter} loading={busy}>{enterLabel}</Button>
-          <Button variant="secondary" size="lg" icon="copy" onClick={onCopy}>复制房间码</Button>
+          <Button variant="secondary" size="lg" icon="copy" onClick={onCopyTicket}>复制完整邀请码</Button>
           <Button variant="danger-ghost" size="lg" icon="close" onClick={onLeave} disabled={busy}>关闭房间</Button>
         </div>
       </Card>
@@ -165,7 +169,7 @@ function RoomView({ room, isHost, onCopy, onLeave, onEnter, busy, enterLabel, pu
         </div>
         {!publicEndpoint && isHost ? (
           <div className="link-settings-note">
-            房间码目前只含局域网地址：坐同一路由器下能直接加入，跨网需要公网地址（端口映射）或中继。
+            完整邀请码目前只含局域网地址：坐同一路由器下能直接加入，跨网需要公网地址（端口映射）或中继。
             到「设置 → 联机」填写或让自动探测跑一次。
           </div>
         ) : null}
@@ -350,7 +354,7 @@ export function LinkPage() {
   const [busy, setBusy] = useState(false)
   const [starting, setStarting] = useState(false)
   const [actionError, setActionError] = useState<UiErrorInfo | null>(null)
-  const [copied, setCopied] = useState(false)
+  const [copiedKind, setCopiedKind] = useState<'code' | 'ticket' | null>(null)
   const [strategyNotice, setStrategyNotice] = useState<string | null>(null)
   const [guideOpen, setGuideOpen] = useState(false)
   const [guideReady, setGuideReady] = useState(false)
@@ -422,7 +426,7 @@ export function LinkPage() {
 
   const join = () => {
     if (!invite.trim()) {
-      setActionError({ kind: 'error', title: '房间码为空', detail: '请粘贴房主发来的完整房间码（以 MCL1. 开头的一整段）。', retryable: false })
+      setActionError({ kind: 'error', title: '房间码为空', detail: '同一局域网请输入 6 位短码（如 ABC123）；跨网请粘贴房主发来的完整邀请码（以 MCL1. 开头的一整段）。', retryable: false })
       return
     }
     void run(() => backend.link.join({ ticket: invite.trim(), instanceId: selectedInstance?.id ?? null }))
@@ -434,11 +438,20 @@ export function LinkPage() {
       try {
         const result = await backend.link.copyInvite()
         const ok = await copyToClipboard(result.ticket)
-        setCopied(ok)
-        window.setTimeout(() => setCopied(false), 1800)
+        setCopiedKind(ok ? 'ticket' : null)
+        window.setTimeout(() => setCopiedKind(null), 1800)
       } catch (cause) {
         setActionError(describeError(cause))
       }
+    })()
+  }
+
+  const copyShortCode = () => {
+    if (!room) return
+    void (async () => {
+      const ok = await copyToClipboard(room.code)
+      setCopiedKind(ok ? 'code' : null)
+      window.setTimeout(() => setCopiedKind(null), 1800)
     })()
   }
 
@@ -609,7 +622,7 @@ export function LinkPage() {
                   <Button size="sm" variant="secondary" icon="info" onClick={() => setGuideOpen(true)}>显示进世界步骤</Button>
                 ) : null}
                 <div id="link-room">
-                  <RoomView room={room} isHost={role === 'host'} onCopy={copyInvite} onLeave={() => void run(() => backend.link.leave())} onEnter={enterWorld} busy={busy || starting} enterLabel={premium ? '启动游戏并进服' : '启动游戏并进入多人菜单'} publicEndpoint={publicEndpoint} relayCount={relayCount} />
+                  <RoomView room={room} isHost={role === 'host'} onCopyTicket={copyInvite} onCopyCode={copyShortCode} onLeave={() => void run(() => backend.link.leave())} onEnter={enterWorld} busy={busy || starting} enterLabel={premium ? '启动游戏并进服' : '启动游戏并进入多人菜单'} publicEndpoint={publicEndpoint} relayCount={relayCount} />
                 </div>
               </>
             ) : null}
@@ -618,7 +631,7 @@ export function LinkPage() {
                 <LanWorldPanel instanceId={selectedInstance?.id ?? null} instanceName={selectedInstance?.name} premium={premium} onStartGuided={() => void startGuided()} />
               </div>
             ) : null}
-            {copied ? <div className="nw-copy-note"><Icon name="check" />房间码已复制到剪贴板（不会写入日志）。</div> : null}
+            {copiedKind ? <div className="nw-copy-note"><Icon name="check" />{copiedKind === 'ticket' ? '完整邀请码已复制到剪贴板（跨网加入用，不会写入日志）。' : '6 位短码已复制到剪贴板（仅同一局域网加入用）。'}</div> : null}
             {actionError ? <div className="nw-inline-error">{actionError.title}：{actionError.detail}</div> : null}
           </div>
           <aside className="link-aside" id="link-info">
@@ -644,7 +657,7 @@ export function LinkPage() {
               <h3>怎么玩</h3>
               <div className="steps">
                 <div className="step"><span><strong>双方使用同一实例</strong>（版本/加载器一致）</span></div>
-                <div className="step"><span><strong>房主创建房间</strong>，把房间码发给朋友</span></div>
+                <div className="step"><span><strong>房主创建房间</strong>，同局域网发 6 位短码，跨网发完整邀请码</span></div>
                 <div className="step"><span><strong>成员加入后启动游戏</strong></span></div>
                 <div className="step"><span><strong>房主对局域网开放</strong>，成员在多人游戏加入</span></div>
               </div>
@@ -704,8 +717,8 @@ export function LinkPage() {
               ) : (
                 <>
                   <div className="join-form" style={{ marginTop: 16 }}>
-                    <Field label="房间码" hint="形如 MCL1.XXXXXX.…；这是一整段，复制完整后粘贴">
-                      <Input value={invite} onChange={(event) => setInvite(event.target.value)} placeholder="粘贴房主发来的房间码" aria-label="房间码" />
+                    <Field label="房间码 / 邀请码" hint="同一局域网：输入 6 位短码（如 ABC123）；跨网：粘贴完整邀请码（以 MCL1. 开头的一整段）">
+                      <Input value={invite} onChange={(event) => setInvite(event.target.value)} placeholder="6 位短码（同局域网）或完整 MCL1 邀请码（跨网）" aria-label="房间码或邀请码" />
                     </Field>
                     <Button variant="primary" size="lg" icon="link" onClick={join} loading={busy} disabled={!invite.trim()}>加入房间</Button>
                   </div>

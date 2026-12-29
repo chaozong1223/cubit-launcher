@@ -1,7 +1,8 @@
 import net from 'node:net'
+import crypto from 'node:crypto'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ScopedLogger } from '../../../kernel/logger'
-import { HostControl } from '../control'
+import { HostControl, MemberControl, type ControlMemberInput } from '../control'
 import { helloAuth } from '../ticket'
 
 const silentLog = {
@@ -17,6 +18,14 @@ const controls: HostControl[] = []
 afterEach(async () => {
   for (const control of controls.splice(0)) await control.close()
 })
+
+const member: ControlMemberInput = {
+  id: 'm1',
+  name: 'member',
+  mcVersion: '1.20.1',
+  loader: 'vanilla',
+  path: 'direct',
+}
 
 function waitFor(condition: () => boolean, timeoutMs = 3_000): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -144,5 +153,114 @@ describe('HostControl heartbeat and auth', () => {
     second.resume()
     await new Promise((resolve) => setTimeout(resolve, 300))
     second.destroy()
+  })
+
+  it('accepts the LAN short-code token only on the LAN listener, never on the tunnel listener', async () => {
+    const token = crypto.randomBytes(32)
+    const lanJoinSecret = crypto.randomBytes(32)
+    const host = new HostControl({
+      code: 'ABC123',
+      token,
+      lanJoinSecret,
+      hostName: 'host',
+      mcVersion: '1.20.1',
+      loader: 'vanilla',
+      maxMembers: 2,
+      log: silentLog,
+      heartbeatTimeoutMs: 5_000,
+    })
+    controls.push(host)
+    const lanPort = await host.listen('127.0.0.1', 0, { allowLanCode: true })
+    const tunnelPort = await host.listen('127.0.0.1', 0)
+
+    const lanMember = new MemberControl({
+      code: 'ABC123',
+      token: lanJoinSecret,
+      endpoint: { host: '127.0.0.1', port: lanPort },
+      member,
+      log: silentLog,
+      heartbeatIntervalMs: 2_000,
+      heartbeatTimeoutMs: 5_000,
+    })
+    const welcome = await lanMember.connect()
+    expect(welcome.room.code).toBe('ABC123')
+    expect(welcome.members.some((entry) => entry.role === 'member')).toBe(true)
+    await lanMember.leave()
+
+    const rejected = new MemberControl({
+      code: 'ABC123',
+      token: lanJoinSecret,
+      endpoint: { host: '127.0.0.1', port: tunnelPort },
+      member,
+      log: silentLog,
+      connectTimeoutMs: 1_000,
+    })
+    await expect(rejected.connect()).rejects.toMatchObject({ code: 'AUTH_FAILED' })
+
+    const ticketMember = new MemberControl({
+      code: 'ABC123',
+      token,
+      endpoint: { host: '127.0.0.1', port: tunnelPort },
+      member,
+      log: silentLog,
+      heartbeatIntervalMs: 2_000,
+      heartbeatTimeoutMs: 5_000,
+    })
+    expect((await ticketMember.connect()).room.code).toBe('ABC123')
+    await ticketMember.leave()
+  })
+
+  it('locks an IP out after repeated bad HELLOs even if the next token is valid', async () => {
+    const token = crypto.randomBytes(32)
+    const host = new HostControl({
+      code: 'ABC123',
+      token,
+      lanJoinSecret: crypto.randomBytes(32),
+      hostName: 'host',
+      mcVersion: '1.20.1',
+      loader: 'vanilla',
+      maxMembers: 2,
+      log: silentLog,
+      heartbeatTimeoutMs: 5_000,
+      maxAuthFailures: 2,
+      authLockMs: 300,
+    })
+    controls.push(host)
+    const port = await host.listen('127.0.0.1', 0, { allowLanCode: true })
+    const wrongToken = Buffer.alloc(32, 7)
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const bad = new MemberControl({
+        code: 'ABC123',
+        token: wrongToken,
+        endpoint: { host: '127.0.0.1', port },
+        member,
+        log: silentLog,
+        connectTimeoutMs: 1_000,
+      })
+      await expect(bad.connect()).rejects.toMatchObject({ code: 'AUTH_FAILED' })
+    }
+
+    const locked = new MemberControl({
+      code: 'ABC123',
+      token,
+      endpoint: { host: '127.0.0.1', port },
+      member,
+      log: silentLog,
+      connectTimeoutMs: 1_000,
+    })
+    await expect(locked.connect()).rejects.toMatchObject({ code: 'NETWORK_UNREACHABLE' })
+
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    const retry = new MemberControl({
+      code: 'ABC123',
+      token,
+      endpoint: { host: '127.0.0.1', port },
+      member,
+      log: silentLog,
+      heartbeatIntervalMs: 2_000,
+      heartbeatTimeoutMs: 5_000,
+    })
+    expect((await retry.connect()).room.code).toBe('ABC123')
+    await retry.leave()
   })
 })

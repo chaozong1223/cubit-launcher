@@ -4,9 +4,11 @@ import { defineContract } from './kernel'
 /**
  * Link / multiplayer contract (docs/04 §8.2).
  *
- * The short `invite` code is only a display / LAN-discovery key. The copyable
- * capability is the full `MCL1.<code>.<payload>.<sig>` ticket returned by
- * `copyInvite`; it must never be logged or used as a React prop.
+ * The short `invite` code is only a display / LAN-discovery key (six-character
+ * joins are LAN-only and carry no tunnel secret). The copyable capability is
+ * the full `MCL1.<code>.<payload>.<sig>` ticket returned by `copyInvite`;
+ * remote/cross-network joins require that ticket, and it must never be logged
+ * or used as a React prop.
  */
 
 export const LINK_ERROR_CODES = [
@@ -293,7 +295,7 @@ export const TestRelayOutputSchema = z.object({
 export type TestRelayOutput = z.infer<typeof TestRelayOutputSchema>
 
 export const ShareServerInputSchema = z.object({
-  /** Must be 25565: short-code rooms agree on that port (shortcode.ts). */
+  /** The server's real listening port; members receive it through the control WELCOME. */
   port: z.number().int().min(1).max(65535),
   mcVersion: z.string().max(64).nullable().default(null),
 })

@@ -30,6 +30,12 @@ interface HostMember extends RoomMember {
 export interface HostControlOptions {
   code: string
   token: Buffer
+  /**
+   * Secondary token derived from the six-character display code. It is honored
+   * only on listeners started with `allowLanCode: true` (the LAN listener), so
+   * the 30-bit code can never authenticate against the tunnel/alias listener.
+   */
+  lanJoinSecret?: Buffer
   hostName: string
   mcVersion: string
   loader: string
@@ -40,6 +46,11 @@ export interface HostControlOptions {
   handshakeTimeoutMs?: number
   /** Cap concurrent unauthenticated sockets (slowloris / ticket spray). */
   maxUnauthenticated?: number
+  /** Failed HELLO handshakes allowed per IP within `authWindowMs`. */
+  maxAuthFailures?: number
+  authWindowMs?: number
+  /** How long an IP is refused after hitting `maxAuthFailures`. */
+  authLockMs?: number
   onMembers?: (members: RoomMember[]) => void
   onError?: (code: string, message: string) => void
 }
@@ -55,17 +66,32 @@ export class HostControl {
   private readonly timeoutMs: number
   private readonly handshakeTimeoutMs: number
   private readonly maxUnauthenticated: number
+  private readonly maxAuthFailures: number
+  private readonly authWindowMs: number
+  private readonly authLockMs: number
+  private readonly authFailures = new Map<
+    string,
+    { windowStart: number; count: number; lockedUntil: number }
+  >()
 
   constructor(private readonly options: HostControlOptions) {
     this.timeoutMs = options.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS
     this.handshakeTimeoutMs = Math.max(1_000, options.handshakeTimeoutMs ?? 10_000)
     this.maxUnauthenticated = Math.max(1, options.maxUnauthenticated ?? 32)
+    this.maxAuthFailures = Math.max(1, options.maxAuthFailures ?? 5)
+    this.authWindowMs = Math.max(1, options.authWindowMs ?? 60_000)
+    this.authLockMs = Math.max(1, options.authLockMs ?? 60_000)
     this.sweeper = setInterval(() => this.sweep(), Math.max(200, Math.floor(this.timeoutMs / 3)))
     this.sweeper.unref?.()
   }
 
-  async listen(host: string, port = 0): Promise<number> {
-    const server = net.createServer((socket) => this.accept(socket))
+  async listen(
+    host: string,
+    port = 0,
+    options: { allowLanCode?: boolean } = {},
+  ): Promise<number> {
+    const allowLanCode = options.allowLanCode === true
+    const server = net.createServer((socket) => this.accept(socket, allowLanCode))
     this.servers.push(server)
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)
@@ -99,6 +125,7 @@ export class HostControl {
     for (const socket of this.sockets) socket.destroy()
     this.sockets.clear()
     this.memberMap.clear()
+    this.authFailures.clear()
     await Promise.all(
       this.servers.map(
         (server) =>
@@ -112,8 +139,14 @@ export class HostControl {
     this.options.onMembers?.([])
   }
 
-  private accept(socket: net.Socket): void {
+  private accept(socket: net.Socket, allowLanCode: boolean): void {
     if (this.closed) {
+      socket.destroy()
+      return
+    }
+    const ip = remoteIp(socket.remoteAddress)
+    if (this.isAuthLocked(ip)) {
+      this.options.log.warn('control auth locked; refusing socket', { ip })
       socket.destroy()
       return
     }
@@ -132,6 +165,7 @@ export class HostControl {
     let buffer = ''
     let member: HostMember | null = null
     let authenticated = false
+    let authToken: Buffer | null = null
     let handshakeTimer: NodeJS.Timeout | null = null
 
     const clearHandshake = (): void => {
@@ -186,6 +220,13 @@ export class HostControl {
               authenticated = value
               if (value) clearHandshake()
             },
+            get authToken() {
+              return authToken
+            },
+            allowLanCode,
+            setAuthToken: (value) => {
+              authToken = value
+            },
             fail,
           })
           if (error) {
@@ -219,6 +260,9 @@ export class HostControl {
       authenticated: boolean
       setMember: (member: HostMember | null) => void
       setAuthenticated: (value: boolean) => void
+      authToken: Buffer | null
+      allowLanCode: boolean
+      setAuthToken: (value: Buffer | null) => void
       fail: (code: string, message: string) => void
     },
   ): { code: string; message: string } | null {
@@ -245,12 +289,24 @@ export class HostControl {
         ) {
           throw new LinkError('AUTH_FAILED', 'member shape')
         }
-        const expected = helloAuth(this.options.token, {
+        const authInput = {
           code: this.options.code,
           nonce: message.nonce,
           memberId: rawMember.id,
-        })
-        if (!safeEqual(expected, String(message.auth ?? ''))) {
+        }
+        const presented = String(message.auth ?? '')
+        let matchedToken: Buffer | null = null
+        if (safeEqual(helloAuth(this.options.token, authInput), presented)) {
+          matchedToken = this.options.token
+        } else if (
+          state.allowLanCode &&
+          this.options.lanJoinSecret &&
+          safeEqual(helloAuth(this.options.lanJoinSecret, authInput), presented)
+        ) {
+          matchedToken = this.options.lanJoinSecret
+        }
+        if (!matchedToken) {
+          this.noteAuthFailure(remoteIp(socket.remoteAddress))
           throw new LinkError('AUTH_FAILED', 'bad auth')
         }
         if (rawMember.mcVersion !== this.options.mcVersion) {
@@ -279,9 +335,11 @@ export class HostControl {
           socket,
           lastSeen: Date.now(),
         }
+        this.clearAuthFailures(remoteIp(socket.remoteAddress))
         this.memberMap.set(member.id, member)
         state.setMember(member)
         state.setAuthenticated(true)
+        state.setAuthToken(matchedToken)
         this.send(socket, {
           t: 'WELCOME',
           v: 1,
@@ -294,7 +352,7 @@ export class HostControl {
           },
           members: this.snapshot(),
           world: this.world,
-          auth: welcomeAuth(this.options.token, { code: this.options.code, nonce: message.nonce }),
+          auth: welcomeAuth(matchedToken, { code: this.options.code, nonce: message.nonce }),
         })
         this.options.log.info('member joined', { memberId: member.id, name: member.name })
         this.broadcastMembers()
@@ -353,6 +411,39 @@ export class HostControl {
         this.options.onError?.('HEARTBEAT_TIMEOUT', 'member heartbeat timeout')
       }
     }
+  }
+
+  private isAuthLocked(ip: string): boolean {
+    const entry = this.authFailures.get(ip)
+    if (!entry) return false
+    const now = Date.now()
+    if (entry.lockedUntil > now) return true
+    if (entry.lockedUntil > 0 || now - entry.windowStart > this.authWindowMs) {
+      this.authFailures.delete(ip)
+    }
+    return false
+  }
+
+  private noteAuthFailure(ip: string): void {
+    const now = Date.now()
+    let entry = this.authFailures.get(ip)
+    if (!entry || now - entry.windowStart > this.authWindowMs) {
+      entry = { windowStart: now, count: 0, lockedUntil: 0 }
+    }
+    entry.count += 1
+    if (entry.count >= this.maxAuthFailures && entry.lockedUntil <= now) {
+      entry.lockedUntil = now + this.authLockMs
+      this.options.log.warn('control auth locked after repeated failures', {
+        ip,
+        failures: entry.count,
+        lockMs: this.authLockMs,
+      })
+    }
+    this.authFailures.set(ip, entry)
+  }
+
+  private clearAuthFailures(ip: string): void {
+    this.authFailures.delete(ip)
   }
 
   private snapshot(): RoomMember[] {
@@ -655,4 +746,8 @@ export function normalizeWorld(value: unknown): WorldInfo {
   const state = raw.state === 'open' || raw.state === 'closed' ? raw.state : 'pending'
   const address = typeof raw.address === 'string' ? raw.address : null
   return { port, state, address }
+}
+
+function remoteIp(address: string | undefined): string {
+  return (address ?? 'unknown').replace(/^::ffff:/, '')
 }

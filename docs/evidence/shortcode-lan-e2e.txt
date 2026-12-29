@@ -1,0 +1,28 @@
+
+ RUN  v5.0.5 D:/DSH-工作文件/mc-launcher
+
+stdout | src/main/modules/net/__tests__/real-shortcode-lan.test.ts > real short-code LAN end-to-end (opt-in: MCL_REAL_SHORTCODE=1) > joins a random-port LAN world by six-character code through real multicast discovery
+[real-shortcode] host announced {"code":"EMKDHQ","controlPort":57344,"state":"waiting"}
+
+stdout | src/main/modules/net/__tests__/real-shortcode-lan.test.ts > real short-code LAN end-to-end (opt-in: MCL_REAL_SHORTCODE=1) > joins a random-port LAN world by six-character code through real multicast discovery
+[real-shortcode] member joined {"state":"connected","transport":"lan","worldPort":57342,"members":2,"tunnel":"idle","error":null}
+
+stdout | src/main/modules/net/__tests__/real-shortcode-lan.test.ts > real short-code LAN end-to-end (opt-in: MCL_REAL_SHORTCODE=1) > joins a random-port LAN world by six-character code through real multicast discovery
+[real-shortcode] world probe {"port":57342,"reply":"MCL-E2E-WORLD-OK"}
+
+stdout | src/main/modules/net/__tests__/real-shortcode-lan.test.ts > real short-code LAN end-to-end (opt-in: MCL_REAL_SHORTCODE=1) > joins a random-port LAN world by six-character code through real multicast discovery
+[real-shortcode] world probe after change {"port":57343,"reply":"MCL-E2E-WORLD-2-OK"}
+
+stdout | src/main/modules/net/__tests__/real-shortcode-lan.test.ts > real short-code LAN end-to-end (opt-in: MCL_REAL_SHORTCODE=1) > joins a random-port LAN world by six-character code through real multicast discovery
+[real-shortcode] unknown code {"state":"error","transport":"none"}
+
+stdout | src/main/modules/net/__tests__/real-shortcode-lan.test.ts > real short-code LAN end-to-end (opt-in: MCL_REAL_SHORTCODE=1) > joins a random-port LAN world by six-character code through real multicast discovery
+[real-shortcode] host close observed by member {"state":"error"}
+
+ ✓ src/main/modules/net/__tests__/real-shortcode-lan.test.ts > real short-code LAN end-to-end (opt-in: MCL_REAL_SHORTCODE=1) > joins a random-port LAN world by six-character code through real multicast discovery 1803ms
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Start at  19:35:07
+   Duration  2.02s (tests 94%, import 4%, transform 2%)
+

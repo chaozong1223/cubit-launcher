@@ -48,11 +48,16 @@ import {
 import { probePublicIpv4, testRelayTcp, type PublicIpResult } from './publicip'
 import { discoverRelayPeers } from './relay-discovery'
 import {
-  deriveRoomSecret,
+  deriveLanJoinSecret,
   normalizeShortCode,
-  shortCodeNetworkName,
-  SHORT_CODE_WORLD_PORT,
 } from './shortcode'
+import {
+  RoomAnnouncer,
+  ROOM_ANNOUNCE_INTERVAL_MS,
+  ROOM_DISCOVERY_PORT,
+  discoverRoomByCode,
+  type RoomAnnouncement,
+} from './lan-announce'
 import { HostControl, MemberControl, type MemberWelcome } from './control'
 import { LanWorldDiscovery } from './discovery'
 import type { TunnelHandle, TunnelPort } from './easytier'
@@ -106,6 +111,15 @@ export interface RoomServiceOptions {
   /** Test seam: defaults to os.networkInterfaces() in target.ts. */
   networkInterfaces?: () => NetworkInterfaces
   lookupHost?: (host: string) => Promise<Array<{ address: string }>>
+  /** Test seam: replaces the multicast room lookup used by six-character joins. */
+  discoverRoom?: (
+    code: string,
+    options: { timeoutMs: number; log: ScopedLogger },
+  ) => Promise<RoomAnnouncement | null>
+  roomDiscoveryPort?: number
+  roomAnnounceIntervalMs?: number
+  /** How long a LAN short-code join waits for a room announcement. */
+  shortCodeDiscoveryTimeoutMs?: number
 }
 
 interface JoinTarget {
@@ -117,6 +131,8 @@ export class RoomService {
   private role: 'host' | 'member' | null = null
   /** Set when the member joined with a six-character code instead of a ticket. */
   private shortCode: string | null = null
+  /** Host identity learned from a LAN announcement / control WELCOME. */
+  private shortHost: { name: string; mcVersion: string; loader: string } | null = null
   private state: RoomState = 'idle'
   private transport: Transport = 'none'
   private identity: RoomIdentity | null = null
@@ -156,6 +172,11 @@ export class RoomService {
   private roomTimer: NodeJS.Timeout | null = null
   private worldPoll: NodeJS.Timeout | null = null
   private readonly discovery: LanWorldDiscovery
+  private readonly announcer: RoomAnnouncer
+  private readonly discoverRoom: (
+    code: string,
+    options: { timeoutMs: number; log: ScopedLogger },
+  ) => Promise<RoomAnnouncement | null>
   private readonly eventListeners = new Map<string, Set<(payload: unknown) => void>>()
   private relayPeers: string[]
   private readonly lanIp: string
@@ -169,6 +190,8 @@ export class RoomService {
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
   private readonly randomId: () => string
+  private readonly roomDiscoveryPort: number
+  private readonly shortCodeDiscoveryTimeoutMs: number
 
   constructor(private readonly options: RoomServiceOptions) {
     this.relayPeers = normalizeRelayPeers(options.relayPeers ?? [])
@@ -186,6 +209,20 @@ export class RoomService {
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
     this.randomId = options.randomId ?? (() => crypto.randomBytes(6).toString('hex'))
     this.discovery = new LanWorldDiscovery({ dataRoot: options.dataRoot, log: options.log, now: this.now })
+    this.roomDiscoveryPort = options.roomDiscoveryPort ?? ROOM_DISCOVERY_PORT
+    this.shortCodeDiscoveryTimeoutMs = options.shortCodeDiscoveryTimeoutMs ?? 2_000
+    this.announcer = new RoomAnnouncer(options.log, {
+      port: this.roomDiscoveryPort,
+      intervalMs: options.roomAnnounceIntervalMs ?? ROOM_ANNOUNCE_INTERVAL_MS,
+    })
+    this.discoverRoom =
+      options.discoverRoom ??
+      ((code, lookupOptions) =>
+        discoverRoomByCode(code, {
+          timeoutMs: lookupOptions.timeoutMs,
+          port: this.roomDiscoveryPort,
+          log: lookupOptions.log,
+        }))
   }
 
   status(): RoomInfo | null {
@@ -233,6 +270,7 @@ export class RoomService {
     this.transport = 'none'
     this.ticket = null
     this.parsed = null
+    this.shortHost = null
     this.tunnelHandle = null
     this.lanControlPort = null
     this.aliasControlPort = null
@@ -260,6 +298,7 @@ export class RoomService {
       this.hostControl = new HostControl({
         code: this.identity.code,
         token: this.identity.netSecret,
+        lanJoinSecret: deriveLanJoinSecret(this.identity.code),
         hostName: this.identity.hostName,
         mcVersion: this.identity.mc.version,
         loader: this.identity.mc.loader,
@@ -275,7 +314,7 @@ export class RoomService {
           this.options.log.warn('room control error', { code, message })
         },
       })
-      this.lanControlPort = await this.hostControl.listen(this.lanIp, 0)
+      this.lanControlPort = await this.hostControl.listen(this.lanIp, 0, { allowLanCode: true })
 
       if (input.transport === 'auto' && input.consentTunnel) {
         await this.startHostTunnel()
@@ -283,6 +322,7 @@ export class RoomService {
       this.ticket = this.issueCurrentTicket()
       this.state = 'waiting'
       this.transport = (this.tunnelState as TunnelState) === 'up' ? 'p2p' : 'lan'
+      this.startAnnouncement()
       this.watchLaunch(input.instanceId)
       this.startWorldPoll(instance?.dirName ?? null)
       this.roomTimer = setTimeout(() => { void this.leave() }, 12 * 60 * 60 * 1000)
@@ -307,11 +347,8 @@ export class RoomService {
    */
   async shareServer(input: { port: number; mcVersion: string | null }): Promise<RoomInfo> {
     if (this.role) return this.busySnapshot()
-    if (input.port !== SHORT_CODE_WORLD_PORT) {
-      throw new LinkError(
-        'WORLD_NOT_FOUND',
-        `短码联机约定 ${SHORT_CODE_WORLD_PORT} 端口；当前服务器在 ${input.port}，请把 server.properties 的 server-port 改成 ${SHORT_CODE_WORLD_PORT} 再分享`,
-      )
+    if (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535) {
+      throw new LinkError('WORLD_NOT_FOUND', 'invalid world port')
     }
     this.role = 'host'
     this.state = 'creating'
@@ -324,6 +361,7 @@ export class RoomService {
     this.transport = 'none'
     this.ticket = null
     this.parsed = null
+    this.shortHost = null
     this.tunnelHandle = null
     this.lanControlPort = null
     this.aliasControlPort = null
@@ -350,6 +388,7 @@ export class RoomService {
       this.hostControl = new HostControl({
         code: this.identity.code,
         token: this.identity.netSecret,
+        lanJoinSecret: deriveLanJoinSecret(this.identity.code),
         hostName: this.identity.hostName,
         mcVersion: this.identity.mc.version,
         loader: this.identity.mc.loader,
@@ -365,12 +404,16 @@ export class RoomService {
           this.options.log.warn('room control error', { code, message })
         },
       })
-      this.lanControlPort = await this.hostControl.listen(this.lanIp, 0)
+      this.lanControlPort = await this.hostControl.listen(this.lanIp, 0, { allowLanCode: true })
+      // The dedicated server is already listening: tell the control plane its
+      // real port before any member joins, so WELCOME carries it.
+      this.hostControl.setWorld(this.world)
       await this.startHostTunnel()
       this.ticket = this.issueCurrentTicket()
       this.state = 'waiting'
       // startHostTunnel mutates tunnelState; re-read it through the union.
       this.transport = (this.tunnelState as TunnelState) === 'up' ? 'p2p' : 'lan'
+      this.startAnnouncement()
       this.roomTimer = setTimeout(() => { void this.leave() }, 12 * 60 * 60 * 1000)
       this.roomTimer.unref?.()
       this.emit()
@@ -385,10 +428,6 @@ export class RoomService {
   }
 
   async join(input: { ticket: string; instanceId: string | null }): Promise<RoomInfo> {
-    // A six-character room code needs no ticket: the tunnel identity is derived
-    // from the code itself (see shortcode.ts).
-    const shortCode = normalizeShortCode(input.ticket)
-    if (shortCode) return this.joinByCode({ code: shortCode, instanceId: input.instanceId })
     if (this.role) {
       if (this.role === 'member' && this.state === 'error') {
         await this.leave()
@@ -396,6 +435,10 @@ export class RoomService {
         return this.busySnapshot()
       }
     }
+    // A six-character code is a LAN-only discovery key (shortcode.ts). Remote
+    // joins must present the signed MCL1 ticket, which carries the random key.
+    const shortCode = normalizeShortCode(input.ticket)
+    if (shortCode) return this.joinByCode({ code: shortCode, instanceId: input.instanceId })
     this.role = 'member'
     this.state = 'connecting'
     this.closing = false
@@ -484,20 +527,26 @@ export class RoomService {
   }
 
   /**
-   * Join a room from its six-character code alone.
+   * Join a room on the local network from its six-character display code.
    *
-   * No ticket: the EasyTier network name and key are derived from the code,
-   * both sides meet through the public relays, and the host is reachable at the
-   * fixed mapped address on the agreed LAN port. This is the fallback that makes
-   * "copy a code, paste a code" work without any room registry server.
+   * The code is located through the host's LAN announcement, then used for a
+   * LAN-only control-plane token. The WELCOME carries the room's real world
+   * port (LAN worlds get a random port from Minecraft), so there is no fixed
+   * port assumption. This path never starts an EasyTier tunnel and never sees
+   * the room's random network secret: remote joins need the full MCL1 ticket.
    */
   async joinByCode(input: { code: string; instanceId: string | null }): Promise<RoomInfo> {
     const code = normalizeShortCode(input.code)
     if (!code) {
       throw new LinkError('INVITE_INVALID', '房间码应为 6 位（0-9 A-Z，不含 I/L/O/U）')
     }
-    const tunnel = this.options.tunnel
-    if (!tunnel) throw new LinkError('TUNNEL_FAILED', '当前版本不支持自动隧道')
+    if (this.role) {
+      if (this.role === 'member' && this.state === 'error') {
+        await this.leave()
+      } else {
+        throw new LinkError('ROOM_CLOSED', '请先离开当前房间，再创建或加入新的房间')
+      }
+    }
 
     this.role = 'member'
     this.state = 'connecting'
@@ -506,9 +555,10 @@ export class RoomService {
     this.transport = 'none'
     this.reconnectAttempts = 0
     this.members = []
-    this.world = { port: SHORT_CODE_WORLD_PORT, state: 'open', address: null }
+    this.world = { port: null, state: 'pending', address: null }
     this.tunnelState = 'idle'
     this.tunnelHandle = null
+    this.memberControl = null
     this.localWorldPort = null
     this.localControlPort = null
     this.joinTarget = null
@@ -520,44 +570,84 @@ export class RoomService {
     this.parsed = null
     this.ticket = null
     this.shortCode = code
+    this.shortHost = null
     this.instanceId = input.instanceId
     this.emit()
 
     try {
-      await tunnel.ensureInstalled()
-      this.relayPeers = await discoverRelayPeers(this.relayPeers, { log: this.options.log })
-      const peer = this.relayPeers[0]
-      if (!peer) throw new LinkError('TUNNEL_FAILED', '没有可用的中继节点')
-      this.tunnelState = 'starting'
-      this.emit()
-      const handle = await tunnel.startMember({
-        networkName: shortCodeNetworkName(code),
-        networkSecret: deriveRoomSecret(code).toString('hex'),
-        peer,
-        controlPort: 0,
-        worldPort: SHORT_CODE_WORLD_PORT,
-        relayPeers: this.relayPeers,
+      const announcement = await this.discoverRoom(code, {
+        timeoutMs: this.shortCodeDiscoveryTimeoutMs,
+        log: this.options.log,
       })
-      this.tunnelHandle = handle
-      this.localWorldPort = handle.localWorldPort
-      this.localControlPort = handle.localControlPort
-      this.tunnelState = 'up'
-      this.transport = 'relay'
-      this.state = 'connected'
-      this.joinTarget = {
-        host: '127.0.0.1',
-        port: handle.localWorldPort ?? SHORT_CODE_WORLD_PORT,
+      if (!announcement || announcement.code !== code) {
+        throw new LinkError(
+          'ROOM_NOT_FOUND',
+          '同一局域网内没有发现这个房间码；6 位短码仅限同一局域网，跨网请让房主复制完整邀请码（MCL1. 开头）',
+        )
       }
-      this.emit()
-      this.options.log.info('short code join ready', {
+      const targetHost = await normalizeLanTarget(announcement.host, {
+        source: 'multicast',
+        interfaces: this.options.networkInterfaces?.(),
+        lookup: this.options.lookupHost,
+      })
+      if (!targetHost) {
+        throw new LinkError('INVITE_INVALID', `房主地址不是本机/局域网地址：${announcement.host}`)
+      }
+      this.shortHost = {
+        name: announcement.hostName,
+        mcVersion: announcement.mcVersion,
+        loader: announcement.loader,
+      }
+      this.assertMcCompatible(
+        { version: announcement.mcVersion, loader: announcement.loader },
+        input.instanceId,
+      )
+      const localInstance = input.instanceId ? this.lookupInstance(input.instanceId) : null
+      const control = new MemberControl({
         code,
-        localWorldPort: this.localWorldPort,
+        token: deriveLanJoinSecret(code),
+        endpoint: { host: targetHost, port: announcement.controlPort },
+        member: {
+          id: this.randomId(),
+          name: '玩家',
+          mcVersion: localInstance?.mcVersion ?? announcement.mcVersion,
+          loader: localInstance?.loader ?? announcement.loader,
+          path: 'direct',
+        },
+        log: this.options.log,
+        heartbeatIntervalMs: this.heartbeatIntervalMs,
+        heartbeatTimeoutMs: this.heartbeatTimeoutMs,
+        connectTimeoutMs: Math.max(2_000, this.directProbeTimeoutMs),
+        onMembers: (members) => {
+          this.members = members
+          this.emit()
+        },
+        onWorld: (world) => this.handleWorld(world),
+        onClosed: (error) => void this.handleMemberClosed(error),
+      })
+      const welcome = await control.connect()
+      this.memberControl = control
+      this.memberEndpoint = { host: targetHost, port: announcement.controlPort }
+      this.shortHost = {
+        name: welcome.room.hostName,
+        mcVersion: welcome.room.mcVersion,
+        loader: welcome.room.loader,
+      }
+      this.transport = 'lan'
+      this.applyWelcome(welcome)
+      this.state = 'connected'
+      this.error = null
+      this.emit()
+      this.options.log.info('short code LAN join ready', {
+        code,
+        controlPort: announcement.controlPort,
+        worldPort: this.world.port,
       })
       return this.snapshot()
     } catch (error) {
       this.state = 'error'
-      this.tunnelState = 'failed'
-      this.error = toLinkError(error, 'TUNNEL_FAILED')
+      this.transport = 'none'
+      this.error = toLinkError(error, 'ROOM_NOT_FOUND')
       this.emit()
       throw this.error
     }
@@ -579,6 +669,7 @@ export class RoomService {
       this.emit()
       this.role = null
       this.shortCode = null
+      this.shortHost = null
       this.ticket = null
       this.parsed = null
       this.identity = null
@@ -805,6 +896,20 @@ export class RoomService {
   }
 
   // ---------- host tunnel ----------
+
+  /** Publish the six-character LAN discovery announcement (no secrets). */
+  private startAnnouncement(): void {
+    if (!this.identity || !this.lanControlPort) return
+    this.announcer.start({
+      code: this.identity.code,
+      host: this.lanIp,
+      controlPort: this.lanControlPort,
+      hostName: this.identity.hostName,
+      mcVersion: this.identity.mc.version,
+      loader: this.identity.mc.loader,
+      maxMembers: this.maxMembers,
+    })
+  }
 
   /** The address the invite publishes: the user's own value wins. */
   private effectivePublicIp(): string | null {
@@ -1471,6 +1576,7 @@ export class RoomService {
 
   private async cleanupHost(): Promise<void> {
     this.stopWorldPoll()
+    this.announcer.stop()
     if (this.roomTimer) clearTimeout(this.roomTimer)
     this.roomTimer = null
     for (const unsubscribe of this.launchUnsubscribers.splice(0)) unsubscribe()
@@ -1508,22 +1614,29 @@ export class RoomService {
   }
 
   private assertInstanceCompatible(payload: TicketPayload, instanceId: string | null): void {
+    this.assertMcCompatible(payload.mc, instanceId)
+  }
+
+  private assertMcCompatible(
+    host: { version: string; loader: string },
+    instanceId: string | null,
+  ): void {
     if (!instanceId) return
     const instance = this.lookupInstance(instanceId)
     if (!instance) return
     if (
       instance.mcVersion &&
-      payload.mc.version !== 'unknown' &&
-      instance.mcVersion !== payload.mc.version
+      host.version !== 'unknown' &&
+      instance.mcVersion !== host.version
     ) {
-      throw new LinkError('VERSION_MISMATCH', `host ${payload.mc.version}, local ${instance.mcVersion}`)
+      throw new LinkError('VERSION_MISMATCH', `host ${host.version}, local ${instance.mcVersion}`)
     }
     if (
       instance.loader &&
-      payload.mc.loader !== 'unknown' &&
-      instance.loader !== payload.mc.loader
+      host.loader !== 'unknown' &&
+      instance.loader !== host.loader
     ) {
-      throw new LinkError('LOADER_MISMATCH', `host ${payload.mc.loader}, local ${instance.loader}`)
+      throw new LinkError('LOADER_MISMATCH', `host ${host.loader}, local ${instance.loader}`)
     }
   }
 
@@ -1588,7 +1701,9 @@ export class RoomService {
     const code = this.shortCode ?? (payload ? normalizeCode(payload.code) : '000000')
     const host = payload
       ? { name: payload.host.name, mcVersion: payload.mc.version, loader: payload.mc.loader }
-      : { name: '房主', mcVersion: 'unknown', loader: 'unknown' }
+      : this.shortHost
+        ? { ...this.shortHost }
+        : { name: '房主', mcVersion: 'unknown', loader: 'unknown' }
     return {
       code,
       invite: shortInvite(code),

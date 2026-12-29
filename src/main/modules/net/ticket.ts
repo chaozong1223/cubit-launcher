@@ -1,7 +1,6 @@
 import crypto from 'node:crypto'
 import type { LinkErrorCode } from '@shared/net'
 import { LINK_ERROR_MESSAGES } from '@shared/net'
-import { deriveRoomSecret } from './shortcode'
 
 /**
  * Self-verifying invite tickets (docs/04 §6.2).
@@ -182,9 +181,9 @@ export function createRoomIdentity(input: CreateIdentityInput): RoomIdentity {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519')
   const jwk = publicKey.export({ format: 'jwk' }) as crypto.JsonWebKey
   if (!jwk.x) throw new LinkError('INTERNAL', 'failed to export host public key')
-  // Derived from the room code, not random: a member who only has the six
-  // characters must be able to compute the same tunnel key.
-  const netSecret = deriveRoomSecret(code)
+  // Random 256-bit capability. The six-character display code is LAN-only
+  // discovery (shortcode.ts) and must never derive the tunnel/control secret.
+  const netSecret = crypto.randomBytes(32)
   return {
     roomId,
     code,

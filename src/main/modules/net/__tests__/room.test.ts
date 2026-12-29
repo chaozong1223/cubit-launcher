@@ -10,6 +10,7 @@ import type { TunnelPort } from '../easytier'
 import { findFreePort } from '../easytier'
 import type { TicketTunnel } from '../ticket'
 import type { PublicIpResult } from '../publicip'
+import type { RoomAnnouncement } from '../lan-announce'
 
 const dirs: string[] = []
 const rooms: RoomService[] = []
@@ -89,6 +90,10 @@ function makeRoom(options: {
   autoProbe?: boolean
   probe?: (input: { cliPath: string | null; rpcPort: number | null }) => Promise<PublicIpResult>
   sleep?: (ms: number) => Promise<void>
+  discoverRoom?: (
+    code: string,
+    options: { timeoutMs: number; log: ScopedLogger },
+  ) => Promise<RoomAnnouncement | null>
 } = {}): RoomService {
   const room = new RoomService({
     dataRoot: options.dataRoot ?? tempRoot(),
@@ -110,6 +115,8 @@ function makeRoom(options: {
     autoProbe: options.autoProbe ?? false,
     ...(options.probe ? { probe: options.probe } : {}),
     sleep: options.sleep ?? (async () => undefined),
+    // Unit tests never wait on real multicast; short-code tests inject a lookup.
+    discoverRoom: options.discoverRoom ?? (async () => null),
   })
   rooms.push(room)
   return room
@@ -408,16 +415,167 @@ describe('RoomService LAN flow', () => {
     expect(rejoin.error?.code).toBe('NETWORK_UNREACHABLE')
   })
 
-  it('treats a bare 6-char code as a short-code join that needs a tunnel', async () => {
+  it('rejects a bare 6-char code when the room is not announced on this LAN', async () => {
+    const started: string[] = []
+    const tunnelPort: TunnelPort = {
+      ensureInstalled: async () => undefined,
+      startHost: async () => {
+        started.push('host')
+        throw new Error('not used')
+      },
+      startMember: async () => {
+        started.push('member')
+        throw new Error('short-code joins must not start an EasyTier tunnel')
+      },
+      addPortForward: async () => undefined,
+      stop: async () => undefined,
+    }
     const host = makeRoom()
     const created = await host.create({ instanceId: 'a', transport: 'lan', consentTunnel: false })
     expect(created.code).toHaveLength(6)
-    const member = makeRoom()
-    // This fixture has no tunnel installed, so the short-code path reports the
-    // missing tunnel instead of pretending the code was a malformed ticket.
+    const member = makeRoom({ tunnel: tunnelPort })
     await expect(member.join({ ticket: 'A3K9QZ', instanceId: 'a' })).rejects.toMatchObject({
-      code: 'TUNNEL_FAILED',
+      code: 'ROOM_NOT_FOUND',
     })
+    expect(member.status()?.state).toBe('error')
+    expect(member.status()?.error?.message).toContain('仅限同一局域网')
+    expect(started).toEqual([])
+    await host.dispose()
+  })
+
+  it('joins a LAN room by 6-char code and uses the real random world port from WELCOME', async () => {
+    const started: string[] = []
+    const refusingTunnel: TunnelPort = {
+      ensureInstalled: async () => undefined,
+      startHost: async () => {
+        started.push('host')
+        throw new Error('not used')
+      },
+      startMember: async () => {
+        started.push('member')
+        throw new Error('short-code joins must not start an EasyTier tunnel')
+      },
+      addPortForward: async () => undefined,
+      stop: async () => undefined,
+    }
+    const host = makeRoom()
+    const created = await host.create({ instanceId: 'a', transport: 'lan', consentTunnel: false })
+    expect(created.ports.control).toBeGreaterThan(0)
+    // Minecraft's "Open to LAN" picks a random port, not 25565.
+    await host.setWorldPort({ port: 60321 })
+
+    const launch = new FakeLaunch()
+    const member = makeRoom({
+      tunnel: refusingTunnel,
+      launch,
+      discoverRoom: async (code) => ({
+        code,
+        host: '127.0.0.1',
+        controlPort: created.ports.control as number,
+        hostName: '房主',
+        mcVersion: '1.20.1',
+        loader: 'vanilla',
+        maxMembers: 2,
+      }),
+    })
+    const joined = await member.join({ ticket: created.code, instanceId: 'b' })
+    expect(joined.state).toBe('connected')
+    expect(joined.transport).toBe('lan')
+    expect(joined.error).toBeNull()
+    expect(joined.world.port).toBe(60321)
+    expect(joined.members).toHaveLength(2)
+    expect(host.status()?.members).toHaveLength(2)
+    expect(started).toEqual([])
+
+    const entered = await member.enterWorld({ instanceId: 'b', accountId: null })
+    expect(entered.server).toEqual({ host: '127.0.0.1', port: 60321 })
+    expect(launch.starts[0].server).toEqual({ host: '127.0.0.1', port: 60321 })
+
+    // A port change after joining reaches the member through the control plane.
+    await host.setWorldPort({ port: 61000 })
+    await waitFor(() => member.status()?.world.port === 61000)
+    expect((await member.enterWorld({ instanceId: 'b', accountId: null })).server).toEqual({
+      host: '127.0.0.1',
+      port: 61000,
+    })
+    await host.dispose()
+  })
+
+  it('refuses a second join with a short code while already in a room', async () => {
+    const host = makeRoom()
+    await host.create({ instanceId: 'a', transport: 'lan', consentTunnel: false })
+    const invite = await host.copyInvite()
+    let lookups = 0
+    const member = makeRoom({
+      discoverRoom: async () => {
+        lookups += 1
+        return null
+      },
+    })
+    expect((await member.join({ ticket: invite.ticket, instanceId: 'a' })).state).toBe('connected')
+    const busy = await member.join({ ticket: host.status()?.code ?? 'A3K9QZ', instanceId: 'a' })
+    expect(busy.state).toBe('connected')
+    expect(busy.error?.code).toBe('ROOM_CLOSED')
+    expect(lookups).toBe(0)
+    await expect(
+      member.joinByCode({ code: host.status()?.code ?? 'A3K9QZ', instanceId: 'a' }),
+    ).rejects.toMatchObject({ code: 'ROOM_CLOSED' })
+    await host.dispose()
+  })
+
+  it('shares a server on any port and lets a LAN member join by code with that port', async () => {
+    const host = makeRoom({ tunnel: hostTunnel() })
+    const shared = await host.shareServer({ port: 25566, mcVersion: '1.20.1' })
+    expect(shared.state).toBe('waiting')
+    expect(shared.world.port).toBe(25566)
+    expect(shared.ports.control).toBeGreaterThan(0)
+    const lanControlPort = (
+      JSON.parse((await host.diagnose()).json) as { ports: { lanControl: number | null } }
+    ).ports.lanControl
+    expect(lanControlPort).toBeGreaterThan(0)
+
+    const member = makeRoom({
+      discoverRoom: async (code) => ({
+        code,
+        host: '127.0.0.1',
+        controlPort: lanControlPort as number,
+        hostName: '房主',
+        mcVersion: '1.20.1',
+        loader: 'vanilla',
+        maxMembers: 2,
+      }),
+    })
+    const joined = await member.join({ ticket: shared.code, instanceId: 'b' })
+    expect(joined.state).toBe('connected')
+    expect(joined.transport).toBe('lan')
+    expect(joined.world.port).toBe(25566)
+    expect(joined.host).toMatchObject({ mcVersion: '1.20.1', loader: 'vanilla' })
+    expect((await member.enterWorld({ instanceId: 'b', accountId: null })).server).toEqual({
+      host: '127.0.0.1',
+      port: 25566,
+    })
+    await host.dispose()
+  })
+
+  it('rejects a LAN short-code join whose version does not match the instance', async () => {
+    const host = makeRoom()
+    const created = await host.create({ instanceId: 'a', transport: 'lan', consentTunnel: false })
+    const member = makeRoom({
+      instance: instances({ b: '1.20.4' }),
+      discoverRoom: async (code) => ({
+        code,
+        host: '127.0.0.1',
+        controlPort: created.ports.control as number,
+        hostName: '房主',
+        mcVersion: '1.20.1',
+        loader: 'vanilla',
+        maxMembers: 2,
+      }),
+    })
+    await expect(member.join({ ticket: created.code, instanceId: 'b' })).rejects.toMatchObject({
+      code: 'VERSION_MISMATCH',
+    })
+    expect(member.status()?.state).toBe('error')
     await host.dispose()
   })
 

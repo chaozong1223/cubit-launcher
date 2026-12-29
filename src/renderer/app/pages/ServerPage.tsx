@@ -49,7 +49,7 @@ export function ServerPage() {
         mcVersion: server.mcVersion,
       })
       setSharedRoom(room)
-      setNotice(`已分享：房间码 ${room.code}`)
+      setNotice(`已分享：6 位短码 ${room.code}（同局域网）；跨网请复制完整邀请码`)
     } catch (cause) {
       setError(describeError(cause))
     } finally {
@@ -60,7 +60,17 @@ export function ServerPage() {
   const copyShared = async (): Promise<void> => {
     if (!sharedRoom) return
     const ok = await copyToClipboard(sharedRoom.code)
-    setNotice(ok ? '房间码已复制' : '复制失败，请手动选中复制')
+    setNotice(ok ? '6 位短码已复制（仅同一局域网加入用）' : '复制失败，请手动选中复制')
+  }
+
+  const copySharedTicket = async (): Promise<void> => {
+    try {
+      const result = await backend.link.copyInvite()
+      const ok = await copyToClipboard(result.ticket)
+      setNotice(ok ? '完整邀请码已复制（跨网加入用）' : '复制失败，请手动选中复制')
+    } catch (cause) {
+      setError(describeError(cause))
+    }
   }
 
   // create form
@@ -258,7 +268,7 @@ export function ServerPage() {
                   ) : (
                     <Button size="sm" variant="primary" onClick={() => void run(() => backend.server.start(server.id), '服务端启动中')} disabled={busy}>启动</Button>
                   )}
-                  {server.state === 'running' && server.port === 25565 ? (
+                  {server.state === 'running' ? (
                     <Button size="sm" variant="secondary" icon="link" onClick={() => void share(server)} disabled={busy}>分享到联机</Button>
                   ) : null}
                   <Button
@@ -292,18 +302,22 @@ export function ServerPage() {
           <div className="card__head">
             <div>
               <h2 className="card__title">已分享到联机</h2>
-              <div className="card__sub">把这个房间码发给朋友，对方在「联机」页粘贴后加入。</div>
+              <div className="card__sub">同一局域网发 6 位短码；跨网请发完整邀请码（点按钮复制）。</div>
             </div>
           </div>
           <div className="invite-box">
             <div>
-              <div className="invite-box__label">房间码</div>
+              <div className="invite-box__label">6 位短码 · 仅同一局域网</div>
               <div className="invite-code">{sharedRoom.code}</div>
               <div className="invite-box__hint">
-                朋友：联机页 → 加入 → 粘贴房间码 → 进游戏（会自动连到你的服务器）
+                同一局域网：朋友在「联机」页输入这 6 位码加入（世界端口 {sharedRoom.world.port ?? '未知'} 由房间自动带过去）。
+                跨网：点「复制完整邀请码」，朋友粘贴完整 MCL1 邀请码加入，走隧道连接你的服务器。
               </div>
             </div>
-            <Button variant="primary" icon="copy" onClick={() => void copyShared()}>复制房间码</Button>
+            <div className="row gap-8" style={{ flexWrap: 'wrap' }}>
+              <Button variant="secondary" icon="copy" onClick={() => void copyShared()}>复制 6 位短码</Button>
+              <Button variant="primary" icon="copy" onClick={() => void copySharedTicket()}>复制完整邀请码</Button>
+            </div>
           </div>
         </Card>
       ) : null}
