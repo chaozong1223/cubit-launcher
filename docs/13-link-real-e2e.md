@@ -137,3 +137,48 @@ npm.cmd --prefix mc-launcher exec vitest run src/main/modules/net/__tests__/real
 - 6 位短码**跨网**加入已取消：没有注册服务器或房主审批机制时，30-bit 短码不能安全地充当远程能力凭证；跨网请发完整邀请码。
 - 仅中继仍为已知失败（§4）且 `real-relay.test.ts` 保持 `describe.skip`。
 - 真跨网/第二台设备、CGNAT、打包后 UI 双击验证仍见 §5。
+
+## 7. 2026-12-29 两台设备真实跨网验证（完整邀请码）
+
+### 7.1 拓扑
+
+| 端 | 位置 / 系统 | 网络出口 | 说明 |
+|---|---|---|---|
+| 房主 | 本机 `GL-SXWBSCOOREEJ` | WLAN `10.33.135.230`（BUAA-Mobile），公网出口 `219.143.23.125`，日志时点 | Windows，EasyTier 2.7.0 使用打包内置副本，自动公网探测开启；被 NAT，无公网入站 |
+| 成员 | GitHub Actions `windows-latest` runner（Azure） | `172.134.241.96`（runner 日志内 `api.ipify.org` 返回值） | 全新 checkout 临时分支 `dae548c`，EasyTier 2.7.0 从 GitHub release 下载并校验 SHA256 |
+
+- 邀请：**完整 `MCL1.` 传票（1071 字节）**，房间短码 `K9KR3E`，TTL 30 分钟；通过环境变量交给成员侧。证据文件不保存传票本身。
+- 房主侧手动增加一个可达的社区公共中继 `tcp://us01.225284.xyz:11010`（来自 <https://ruixuan.online/uptime/easytier> 公共节点列表），所以邀请里共 2 个 relay 端点：自动发现到的 `tcp://183.66.27.22:39409` + 上面配置的中继；另有 WAN/LAN 端点。
+- 世界：房主在 `0.0.0.0:57664` 运行 TCP 替身服务（回 `MCL-CROSSNET-OK`），不是 Minecraft 本体。
+- 成员侧执行的是真实 `RoomService`（`npm run build` 之外用 Vite 把 `net` 模块打成单文件 `crossnet-probe.mjs`，Node 24 在 runner 上运行），不是伪造日志。
+
+### 7.2 结果：两台设备真实跨网通
+
+成员侧按 `wan → lan → relay → relay` 顺序候选：
+
+| 候选 | 结果 |
+|---|---|
+| `tcp://219.143.23.125:57669`（WAN） | `NETWORK_UNREACHABLE: control connect timeout`（主机在对称 NAT 后，公网入站不可达） |
+| `tcp://10.33.135.230:57669`（LAN） | 同上（不在同一局域网） |
+| `tcp://183.66.27.22:39409`（默认发现的共享中继） | 同上（runner 到该中继 TCP 连接超时；同机探针实测 `225284.xyz:11010`、`easytier.weiai.org.cn:11010`、`183.230.36.171:11010`、`us01.225284.xyz:11010`、`et.basd1.de:11010` 可达，`mc.yqst.top` 被拒、`et.0612.fun` 超时、`183.66.27.22:39409` 超时） |
+| `tcp://us01.225284.xyz:11010`（房主配置的社区中继） | **成功**：EasyTier `new peer connection added … remote_addr tcp://us01.225284.xyz:11010`；成员 `state=connected, transport=relay, tunnel=up, worldPort=57664, localWorldPort=58904, members=2`；WELCOME 房主 `mc=1.20.1/vanilla` |
+
+- 成员连到本地 EasyTier 端口转发 `127.0.0.1:58904`，服务端替身收到探测并返回 `MCL-CROSSNET-OK`（成员 `member_result.ok=true`）。
+- 房主日志：`member joined {memberId:"3138f7cf0afa"}` → `host_result {probes:1, joinedSeen:true, members:1, worldPort:57664}`，随后成员 `client_leave`，房主 `host_exit=0`，两侧均无残留 `easytier-core`。
+- 完整证据：[docs/evidence/crossnet-ticket-e2e.txt](evidence/crossnet-ticket-e2e.txt)。
+
+### 7.3 测试中发现并修复的缺陷
+
+- **邀请里的多个 relay 端点只有第一个会被尝试**：`RoomService.tunnelPeers()` 原来用 `payload.endpoints.find(kind === 'relay')`，只取第一个中继。第一次带两个中继运行时，成员尝试完 WAN/LAN/默认中继（183.66…）就失败，邀请里的第二个中继（us01…）根本没进入候选。
+- 修复：`tunnelPeers()` 改为遍历全部 `relay` 端点（去重），并新增单测 `tries every relay endpoint in the invite, not only the first one`；提交 `d784fd8 fix(net): try every relay endpoint in the invite, not just the first`。修复后重跑同一拓扑，第 4 个候选命中并成功。
+- 这直接对应 7.1 的“配置了可达中继”，也说明为什么不用此修复时带备用中继的邀请会形同虚设。
+
+### 7.4 边界与结论
+
+- **已证明**：两台位于不同网络出口的 Windows 设备（本机 + GitHub Actions Azure runner）用**完整邀请码**经真实 EasyTier 2.7.0 侧车建立隧道（经公共中继），完成控制面 WELCOME + 世界端口转发 + TCP 数据往返。这是首次跨越“两台设备 / 两个网络”的实测通过。
+- **未证明**：
+  - 不是 Minecraft 客户端/服务端真实进游戏；世界是 TCP 替身服务，进游戏最后一步仍需结合 `docs/08` 与原版限制验证。
+  - 不是 Electron UI 操作，成员侧通过打包出的真实 `RoomService` 模块执行；打包版 UI 仍需人工双击确认。
+  - 成员是 GitHub Actions 托管的临时 Windows runner，不是实体第二台 PC（但确实是第二台设备、第二网络）。
+  - 主机位于对称 NAT 后，**WAN 直连与 P2P 打洞均未打通**；本轮成功走的是中继。
+  - 默认自动发现仅给出 `183.66.27.22:39409`，它在 GitHub Azure runner 上不可达；`public.easytier.top` / `public2.easytier.cn` 静态兜底仍不可用（官方公共节点已关闭）。所以“开箱即用”的跨网仍受默认中继可达性限制；需要在房主设置里配置可达中继（现有设置入口）或改进内置中继发现的多源/测速/降级（见审计建议）。

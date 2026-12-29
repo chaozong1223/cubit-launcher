@@ -1,0 +1,38 @@
+Cubit Launcher — 两台设备真实跨网联机验证（完整邀请码）
+Date: 2026-12-29 (Asia/Shanghai)
+Host: GL-SXWBSCOOREEJ — WLAN 10.33.135.230 (BUAA-Mobile), public egress 219.143.23.125, Windows, EasyTier 2.7.0 bundled, autoProbe on
+Member: GitHub Actions windows-latest runner (Azure), fresh checkout of temporary branch commit dae548c, EasyTier 2.7.0 downloaded from GitHub release with matching SHA256
+Invite: full MCL1 ticket (1071 bytes), code K9KR3E, TTL 30 min; ticket is NOT stored in this evidence.
+World: Stand-in TCP server on host 0.0.0.0:57664 replying MCL-CROSSNET-OK (not Minecraft itself).
+
+=== HOST (local) selected log lines ===
+[host] INFO relay peers resolved {"discovered":1,"source":"discovery","peers":1}
+[host] WARN sidecar host diagnostic {"line":"2026-12-29T11:49:38.713Z INFO  CORE::INSTANCE::CONNECTION: [8a25de84-a033-4a96-8c2f-4fac304abc37] new peer connection added conn_info=PeerConnInfo { my_peer_id: 1712614128, dst_peer_id: 2789054666, tunnel_info: Some(TunnelInfo { tunnel_type: \"tcp\", local_addr: Some(Url { url: \"tcp://10.33.135.230:57676\" }), remote_addr: Some(Url { url: \"tcp://183.66.27.22:39409\" }), resolved_remote_addr: Some(Url { url: \"tcp://183.66.27.22:39409\" }) }) }"}
+[host] WARN sidecar host diagnostic {"line":"2026-12-29T11:49:38.781Z INFO  CORE::INSTANCE::CONNECTION: [8a25de84-a033-4a96-8c2f-4fac304abc37] new peer connection added conn_info=PeerConnInfo { my_peer_id: 1712614128, dst_peer_id: 11868283, tunnel_info: Some(TunnelInfo { tunnel_type: \"tcp\", local_addr: Some(Url { url: \"tcp://10.33.135.230:57678\" }), remote_addr: Some(Url { url: \"tcp://us01.225284.xyz:11010\" }), resolved_remote_addr: Some(Url { url: \"tcp://43.228.79.100:11010\" }) }) }"}
+[host] INFO host tunnel ready {"peerPort":57669,"alias":"127.0.0.228","publicIp":"219.143.23.125","manualPublicIp":null,"relayPeers":2}
+{"event":"host_created","state":"waiting","transport":"p2p","tunnel":"up","error":null}
+{"event":"invite_ready","code":"K9KR3E","worldPort":57664,"outFile":"D:\\DSH-工作文件\\_crossnet\\real2-invite.txt","lanIp":"10.33.135.230","wanPort":57669,"relayPeers":2,"publicIp":"219.143.23.125","expiresAt":1798546778000}
+[host] INFO member joined {"memberId":"3138f7cf0afa","name":"玩家"}
+{"event":"member_joined","members":2,"transport":"p2p","tunnel":"up"}
+[host] INFO member left {"memberId":"3138f7cf0afa","reason":"client_leave"}
+{"event":"host_result","probes":1,"joinedSeen":true,"state":"waiting","transport":"p2p","tunnel":"up","members":1,"worldPort":57664}
+host_exit=0
+
+=== MEMBER (GitHub Actions windows-latest) selected log lines ===
+runner=GitHub Actions 1000000004
+public_ip=172.134.241.96
+{"event":"member_start","platform":"win32","node":"v24.24.0"}
+[member] INFO relay peers resolved {"discovered":0,"source":"static","peers":2}
+[member] INFO sidecar started {"role":"member","pid":5712,"rpcPort":56278}
+[member] WARN member tunnel failed {"peer":"tcp://219.143.23.125:57669","via":"wan","code":"NETWORK_UNREACHABLE","message":"control connect timeout"}
+[member] INFO tunnel candidate failed; trying the next one {"peer":"tcp://219.143.23.125:57669","via":"wan","code":"NETWORK_UNREACHABLE"}
+[member] INFO sidecar started {"role":"member","pid":4928,"rpcPort":56309}
+[member] WARN member tunnel failed {"peer":"tcp://10.33.135.230:57669","via":"lan","code":"NETWORK_UNREACHABLE","message":"control connect timeout"}
+[member] INFO tunnel candidate failed; trying the next one {"peer":"tcp://10.33.135.230:57669","via":"lan","code":"NETWORK_UNREACHABLE"}
+[member] INFO sidecar started {"role":"member","pid":9032,"rpcPort":58872}
+[member] WARN member tunnel failed {"peer":"tcp://183.66.27.22:39409","via":"relay","code":"NETWORK_UNREACHABLE","message":"control connect timeout"}
+[member] INFO tunnel candidate failed; trying the next one {"peer":"tcp://183.66.27.22:39409","via":"relay","code":"NETWORK_UNREACHABLE"}
+[member] INFO sidecar started {"role":"member","pid":4652,"rpcPort":58903}
+[member] WARN sidecar member diagnostic {"line":"2026-12-29T11:55:19.849Z INFO  CORE::INSTANCE::CONNECTION: [ecc25d78-ba9c-4ae3-a65d-ec2c2f3a23b1] new peer connection added conn_info=PeerConnInfo { my_peer_id: 4169401194, dst_peer_id: 11868283, tunnel_info: Some(TunnelInfo { tunnel_type: \"tcp\", local_addr: Some(Url { url: \"tcp://10.1.0.6:58914\" }), remote_addr: Some(Url { url: \"tcp://us01.225284.xyz:11010\" }), resolved_remote_addr: Some(Url { url: \"tcp://43.228.79.100:11010\" }) }) }"}
+{"event":"member_joined","state":"connected","transport":"relay","tunnel":"up","worldPort":57664,"localWorldPort":58904,"members":2,"error":null,"host":{"name":"房主","mcVersion":"1.20.1","loader":"vanilla"}}
+{"event":"member_result","transport":"relay","tunnel":"up","localWorldPort":58904,"probeTarget":"127.0.0.1:58904","worldPort":57664,"reply":"MCL-CROSSNET-OK","ok":true}
