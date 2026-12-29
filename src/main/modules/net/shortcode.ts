@@ -8,9 +8,12 @@ import { normalizeCode } from './ticket'
  * capability: it exists for display, manual entry and LAN discovery only.
  * Cross-network joins must use the signed `MCL1.` ticket, whose 256-bit network
  * secret is random (ticket.ts). On the LAN the code is turned into a separate
- * HMAC token that only the LAN control listener accepts, and the host rate
- * limits failed handshakes per IP (control.ts); that token is never the EasyTier
- * network secret.
+ * HMAC token that only the LAN control listener accepts; that token is never the
+ * EasyTier network secret. The LAN announcement is plaintext multicast, so
+ * anyone who can receive it on the same LAN can read the code and join (same
+ * trust domain as a Minecraft LAN world). The per-IP rate limit only counts
+ * failed HELLO handshakes; it is not a boundary against LAN eavesdroppers or
+ * impostors.
  */
 
 export const SHORT_CODE_LENGTH = 6

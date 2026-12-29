@@ -3,8 +3,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ScopedLogger } from '../../../kernel/logger'
+import { toHandlerErrorShape } from '../../../kernel/error-shape'
 import { RoomService, parseWorldPort, type InstancePort, type LaunchPort } from '../room'
-import { issueTicket, createRoomIdentity, parseTicket, LinkError } from '../ticket'
+import {
+  issueTicket,
+  createRoomIdentity,
+  parseTicket,
+  LinkError,
+  MAX_TICKET_ENDPOINTS,
+} from '../ticket'
 import { HostControl } from '../control'
 import type { TunnelPort } from '../easytier'
 import { findFreePort } from '../easytier'
@@ -88,6 +95,7 @@ function makeRoom(options: {
   dataRoot?: string
   publicIp?: string | null
   autoProbe?: boolean
+  relayPeers?: string[]
   probe?: (input: { cliPath: string | null; rpcPort: number | null }) => Promise<PublicIpResult>
   sleep?: (ms: number) => Promise<void>
   discoverRoom?: (
@@ -110,6 +118,7 @@ function makeRoom(options: {
     directProbeTimeoutMs: 500,
     reconnectDelayMs: 10,
     publicIp: options.publicIp ?? null,
+    relayPeers: options.relayPeers,
     // Tests never touch the real network: the probe is off unless a test
     // injects its own `probe` seam.
     autoProbe: options.autoProbe ?? false,
@@ -151,6 +160,7 @@ describe('RoomService LAN flow', () => {
     const host = makeRoom({ launch })
     const created = await host.create({ instanceId: 'a', transport: 'lan', consentTunnel: false })
     expect(created.state).toBe('waiting')
+    expect(created.role).toBe('host')
     expect(created.code).toMatch(/^[0-9A-HJKMNP-TV-Z]{6}$/)
     expect(created.invite).toBe(`MCL-${created.code}`)
     expect(created.tunnel.state).toBe('idle')
@@ -164,6 +174,7 @@ describe('RoomService LAN flow', () => {
     const member = makeRoom({ launch })
     const joined = await member.join({ ticket: invite.ticket, instanceId: 'b' })
     expect(joined.state).toBe('connected')
+    expect(joined.role).toBe('member')
     expect(joined.transport).toBe('lan')
     expect(joined.members).toHaveLength(2)
     expect(joined.members[0]).toMatchObject({ role: 'host', pingMs: 0 })
@@ -434,8 +445,14 @@ describe('RoomService LAN flow', () => {
     const created = await host.create({ instanceId: 'a', transport: 'lan', consentTunnel: false })
     expect(created.code).toHaveLength(6)
     const member = makeRoom({ tunnel: tunnelPort })
-    await expect(member.join({ ticket: 'A3K9QZ', instanceId: 'a' })).rejects.toMatchObject({
-      code: 'ROOM_NOT_FOUND',
+    const failure = await member.join({ ticket: 'A3K9QZ', instanceId: 'a' }).then(
+      () => null,
+      (error: unknown) => error,
+    )
+    expect(failure).toMatchObject({ code: 'INVITE_INCOMPLETE' })
+    expect(toHandlerErrorShape(failure)).toMatchObject({
+      code: 'INVITE_INCOMPLETE',
+      message: expect.stringContaining('仅限同一局域网'),
     })
     expect(member.status()?.state).toBe('error')
     expect(member.status()?.error?.message).toContain('仅限同一局域网')
@@ -501,6 +518,46 @@ describe('RoomService LAN flow', () => {
     await host.dispose()
   })
 
+  it('reports a short-code member disconnect directly without a reconnect phase', async () => {
+    const host = makeRoom()
+    const created = await host.create({ instanceId: 'a', transport: 'lan', consentTunnel: false })
+    const member = makeRoom({
+      discoverRoom: async (code) => ({
+        code,
+        host: '127.0.0.1',
+        controlPort: created.ports.control as number,
+        hostName: '房主',
+        mcVersion: '1.20.1',
+        loader: 'vanilla',
+        maxMembers: 2,
+      }),
+    })
+    const states: string[] = []
+    const memberStatuses: string[] = []
+    member.onEvent('state', (payload) => {
+      const state = (payload as { state?: unknown }).state
+      if (typeof state === 'string') states.push(state)
+    })
+    member.onEvent('members', (payload) => {
+      for (const entry of payload as Array<{ role?: string; status?: string }>) {
+        if (entry.role === 'member' && typeof entry.status === 'string') {
+          memberStatuses.push(entry.status)
+        }
+      }
+    })
+    const joined = await member.join({ ticket: created.code, instanceId: 'b' })
+    expect(joined.state).toBe('connected')
+    states.length = 0
+    memberStatuses.length = 0
+
+    await host.leave()
+    await waitFor(() => member.status()?.state === 'error')
+    expect(['ROOM_CLOSED', 'NETWORK_UNREACHABLE']).toContain(member.status()?.error?.code)
+    expect(states).not.toContain('connecting')
+    expect(memberStatuses).not.toContain('reconnecting')
+    expect(memberStatuses.at(-1)).toBe('disconnected')
+  })
+
   it('refuses a second join with a short code while already in a room', async () => {
     const host = makeRoom()
     await host.create({ instanceId: 'a', transport: 'lan', consentTunnel: false })
@@ -553,6 +610,62 @@ describe('RoomService LAN flow', () => {
     expect((await member.enterWorld({ instanceId: 'b', accountId: null })).server).toEqual({
       host: '127.0.0.1',
       port: 25566,
+    })
+    await host.dispose()
+  })
+
+  it('shares a modded server with its real loader and lets a matching instance join', async () => {
+    const host = makeRoom({ tunnel: hostTunnel() })
+    const shared = await host.shareServer({
+      port: 25566,
+      mcVersion: '1.20.1',
+      loader: 'forge',
+    })
+    expect(shared.host.loader).toBe('forge')
+    const invite = await host.copyInvite()
+    expect(parseTicket(invite.ticket).payload.mc.loader).toBe('forge')
+    const lanControlPort = (
+      JSON.parse((await host.diagnose()).json) as { ports: { lanControl: number | null } }
+    ).ports.lanControl
+    expect(lanControlPort).toBeGreaterThan(0)
+
+    const forgeInstance: InstancePort = {
+      get: () => ({ mcVersion: '1.20.1', loader: { type: 'forge' }, dirName: 'b' }),
+    }
+    const codeMember = makeRoom({
+      instance: forgeInstance,
+      discoverRoom: async (code) => ({
+        code,
+        host: '127.0.0.1',
+        controlPort: lanControlPort as number,
+        hostName: '房主',
+        mcVersion: '1.20.1',
+        loader: 'forge',
+        maxMembers: 2,
+      }),
+    })
+    const byCode = await codeMember.join({ ticket: shared.code, instanceId: 'b' })
+    expect(byCode.state).toBe('connected')
+    expect(byCode.host.loader).toBe('forge')
+
+    const ticketMember = makeRoom({ instance: forgeInstance })
+    const byTicket = await ticketMember.join({ ticket: invite.ticket, instanceId: 'b' })
+    expect(byTicket.state).toBe('connected')
+    expect(byTicket.host.loader).toBe('forge')
+
+    const vanillaMember = makeRoom({
+      discoverRoom: async (code) => ({
+        code,
+        host: '127.0.0.1',
+        controlPort: lanControlPort as number,
+        hostName: '房主',
+        mcVersion: '1.20.1',
+        loader: 'forge',
+        maxMembers: 2,
+      }),
+    })
+    await expect(vanillaMember.join({ ticket: shared.code, instanceId: 'b' })).rejects.toMatchObject({
+      code: 'LOADER_MISMATCH',
     })
     await host.dispose()
   })
@@ -778,7 +891,12 @@ describe('RoomService WAN endpoint and settings', () => {
     // No WAN endpoint (the probe failed), but the relay path stays: shared
     // EasyTier relays are discovered on every host start, so the invite still
     // carries a route a member can dial without a public address.
-    expect(payload.endpoints.map((endpoint) => endpoint.kind)).toEqual(['lan', 'relay'])
+    // Relay discovery may return one discovered peer or the two static
+    // fallbacks depending on the network, so only assert the endpoint shape.
+    expect(payload.endpoints[0]?.kind).toBe('lan')
+    expect(payload.endpoints.length).toBeGreaterThanOrEqual(2)
+    expect(payload.endpoints.length).toBeLessThanOrEqual(MAX_TICKET_ENDPOINTS)
+    expect(payload.endpoints.slice(1).every((endpoint) => endpoint.kind === 'relay')).toBe(true)
     expect(host.settings().probeDetail).toContain('4.ipw.cn')
     expect(host.settings().effectivePublicIp).toBeNull()
     await host.dispose()
@@ -826,6 +944,29 @@ describe('RoomService WAN endpoint and settings', () => {
     await expect(
       host.updateSettings({ relayPeers: ['relay.example.com'] }),
     ).rejects.toMatchObject({ code: 'INVITE_INVALID' })
+    await host.dispose()
+  })
+
+  it('caps the invite at 4 endpoints and prioritizes user relays over discovered ones', async () => {
+    const host = makeRoom({
+      tunnel: hostTunnel(),
+      publicIp: '198.51.100.7',
+      relayPeers: ['tcp://user-one.example:11010', 'tcp://user-two.example:11010'],
+    })
+    const created = await host.create({ instanceId: 'a', transport: 'auto', consentTunnel: true })
+    expect(created.state).toBe('waiting')
+    const issued = await host.copyInvite()
+    const payload = parseTicket(issued.ticket).payload
+    expect(payload.endpoints.length).toBeLessThanOrEqual(MAX_TICKET_ENDPOINTS)
+    expect(payload.endpoints.length).toBe(4)
+    expect(payload.endpoints.slice(0, 2).map((endpoint) => endpoint.kind)).toEqual(['wan', 'lan'])
+    const relays = payload.endpoints.filter((endpoint) => endpoint.kind === 'relay')
+    expect(relays).toEqual(
+      expect.arrayContaining([
+        { kind: 'relay', host: 'user-one.example', port: 11010 },
+        { kind: 'relay', host: 'user-two.example', port: 11010 },
+      ]),
+    )
     await host.dispose()
   })
 

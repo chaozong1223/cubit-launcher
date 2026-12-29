@@ -9,6 +9,7 @@ import type {
   RoomInfo,
   RoomMember,
   RoomState,
+  ShareServerInput,
   TestRelayInput,
   TestRelayOutput,
   Transport,
@@ -29,6 +30,7 @@ import {
 import {
   createRoomIdentity,
   issueTicket,
+  MAX_TICKET_ENDPOINTS,
   normalizeCode,
   parseTicket,
   shortInvite,
@@ -179,6 +181,8 @@ export class RoomService {
   ) => Promise<RoomAnnouncement | null>
   private readonly eventListeners = new Map<string, Set<(payload: unknown) => void>>()
   private relayPeers: string[]
+  /** Relays the user configured (or env supplied), kept apart for invite priority. */
+  private configuredRelayPeers: string[]
   private readonly lanIp: string
   private readonly aliasIp: string
   private readonly maxMembers: number
@@ -194,7 +198,8 @@ export class RoomService {
   private readonly shortCodeDiscoveryTimeoutMs: number
 
   constructor(private readonly options: RoomServiceOptions) {
-    this.relayPeers = normalizeRelayPeers(options.relayPeers ?? [])
+    this.configuredRelayPeers = normalizeRelayPeers(options.relayPeers ?? [])
+    this.relayPeers = [...this.configuredRelayPeers]
     this.manualPublicIp = normalizePublicHost(options.publicIp ?? null)
     this.autoProbe = options.autoProbe !== false
     this.lanIp = options.lanIp ?? pickLanIp()
@@ -345,7 +350,7 @@ export class RoomService {
    * server is already listening, so the port is known up front and no world
    * polling or launch watching is needed.
    */
-  async shareServer(input: { port: number; mcVersion: string | null }): Promise<RoomInfo> {
+  async shareServer(input: ShareServerInput): Promise<RoomInfo> {
     if (this.role) return this.busySnapshot()
     if (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535) {
       throw new LinkError('WORLD_NOT_FOUND', 'invalid world port')
@@ -373,7 +378,7 @@ export class RoomService {
     this.identity = createRoomIdentity({
       hostName: '房主',
       mcVersion: input.mcVersion ?? 'unknown',
-      loader: 'vanilla',
+      loader: input.loader ?? 'vanilla',
       maxMembers: this.maxMembers,
     })
     this.members = [this.hostMember()]
@@ -580,10 +585,7 @@ export class RoomService {
         log: this.options.log,
       })
       if (!announcement || announcement.code !== code) {
-        throw new LinkError(
-          'ROOM_NOT_FOUND',
-          '同一局域网内没有发现这个房间码；6 位短码仅限同一局域网，跨网请让房主复制完整邀请码（MCL1. 开头）',
-        )
+        throw new LinkError('INVITE_INCOMPLETE')
       }
       const targetHost = await normalizeLanTarget(announcement.host, {
         source: 'multicast',
@@ -971,7 +973,9 @@ export class RoomService {
       // Discover the shared relay nodes (陶瓦联机's public EasyTier peers).
       // The static hostnames do not resolve on every network; the HTTP
       // endpoints answer with a dialable tcp://host:port, measured 2026-11-05.
-      this.relayPeers = await discoverRelayPeers(this.relayPeers, { log: this.options.log })
+      this.relayPeers = await discoverRelayPeers(this.configuredRelayPeers, {
+        log: this.options.log,
+      })
       const handle = await tunnel.startHost({
         networkName: `mcl-${this.identity.code.toLowerCase()}`,
         networkSecret: this.identity.netSecret.toString('hex'),
@@ -1067,6 +1071,7 @@ export class RoomService {
     this.manualPublicIp = next.publicIp
     this.autoProbe = next.autoProbe
     this.relayPeers = next.relayPeers
+    this.configuredRelayPeers = [...next.relayPeers]
     if (this.manualPublicIp) {
       this.probeDetail = '使用手动填写的公网地址'
     } else if (this.detectedPublicIp) {
@@ -1107,9 +1112,29 @@ export class RoomService {
     if (this.lanControlPort) {
       endpoints.push({ kind: 'lan', host: this.lanIp, port: this.lanControlPort })
     }
-    for (const relay of this.relayPeers) {
+    // Keep the invite within MAX_TICKET_ENDPOINTS: WAN and LAN are reserved
+    // first, then user-configured relays take precedence over discovered ones.
+    const relayOrder: string[] = []
+    const queueRelay = (peer: string): void => {
+      if (!relayOrder.includes(peer)) relayOrder.push(peer)
+    }
+    for (const relay of this.configuredRelayPeers) queueRelay(relay)
+    for (const relay of this.relayPeers) queueRelay(relay)
+    let droppedRelays = 0
+    for (const relay of relayOrder) {
       const parsed = /^(?:tcp|udp):\/\/([^/:]+):(\d+)$/.exec(relay)
-      if (parsed) endpoints.push({ kind: 'relay', host: parsed[1], port: Number(parsed[2]) })
+      if (!parsed) continue
+      if (endpoints.length >= MAX_TICKET_ENDPOINTS) {
+        droppedRelays += 1
+        continue
+      }
+      endpoints.push({ kind: 'relay', host: parsed[1], port: Number(parsed[2]) })
+    }
+    if (droppedRelays > 0) {
+      this.options.log.warn('ticket endpoint budget reached; relays dropped', {
+        droppedRelays,
+        maxEndpoints: MAX_TICKET_ENDPOINTS,
+      })
     }
     return issueTicket({
       identity: this.identity,
@@ -1441,6 +1466,15 @@ export class RoomService {
 
   private async handleMemberClosed(error: LinkError): Promise<void> {
     if (this.closing || this.role !== 'member' || this.state === 'error') return
+    if (!this.parsed) {
+      // Six-character (LAN) members have no ticket to redial with: report the
+      // disconnect immediately instead of a misleading brief "reconnecting".
+      this.state = 'error'
+      this.error = error
+      this.markMemberStatus('disconnected')
+      this.emit()
+      return
+    }
     if (this.reconnectAttempts >= 1) {
       this.state = 'error'
       this.error = error
@@ -1711,6 +1745,7 @@ export class RoomService {
     return {
       code,
       invite: shortInvite(code),
+      role: this.role,
       state: this.state,
       transport: this.transport,
       tunnel: {

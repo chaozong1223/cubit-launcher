@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { defineContract } from './kernel'
+import { ServerLoader } from './server'
 
 /**
  * Link / multiplayer contract (docs/04 §8.2).
@@ -46,7 +47,7 @@ export type LinkErrorCode = (typeof LINK_ERROR_CODES)[number]
 export const LINK_ERROR_MESSAGES: Record<LinkErrorCode, string> = {
   INVITE_INVALID: '邀请码不正确或已过期',
   INVITE_EXPIRED: '邀请码已过期，请让房主重新生成',
-  INVITE_INCOMPLETE: '跨网联机需要完整邀请码，不是 6 位房间号',
+  INVITE_INCOMPLETE: '6 位短码仅限同一局域网；跨网联机请粘贴完整邀请码',
   TICKET_SIGNATURE_INVALID: '邀请码被修改，无法验证',
   TICKET_MALFORMED: '邀请码格式不正确',
   ROOM_NOT_FOUND: '房间不存在或已关闭',
@@ -185,6 +186,8 @@ export type ManualGuide = z.infer<typeof ManualGuideSchema>
 export const RoomInfoSchema = z.object({
   code: z.string().length(6),
   invite: z.string().regex(/^MCL-[0-9A-HJKMNP-TV-Z]{6}$/),
+  /** This client's actual role in the room; survives renderer remounts/reloads. */
+  role: z.enum(['host', 'member']).nullable(),
   state: RoomState,
   transport: Transport,
   tunnel: TunnelInfoSchema,
@@ -298,6 +301,8 @@ export const ShareServerInputSchema = z.object({
   /** The server's real listening port; members receive it through the control WELCOME. */
   port: z.number().int().min(1).max(65535),
   mcVersion: z.string().max(64).nullable().default(null),
+  /** The server's real loader, so modded clients pass the version/loader check. */
+  loader: ServerLoader.optional(),
 })
 export type ShareServerInput = z.infer<typeof ShareServerInputSchema>
 

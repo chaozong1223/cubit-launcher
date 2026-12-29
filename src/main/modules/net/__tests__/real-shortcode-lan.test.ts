@@ -241,7 +241,7 @@ describeReal('real short-code LAN end-to-end (opt-in: MCL_REAL_SHORTCODE=1)', ()
       })
       rooms.push(stranger)
       await expect(stranger.join({ ticket: 'ZZZZZZ', instanceId: null })).rejects.toMatchObject({
-        code: 'ROOM_NOT_FOUND',
+        code: 'INVITE_INCOMPLETE',
       })
       console.log(
         '[real-shortcode] unknown code',

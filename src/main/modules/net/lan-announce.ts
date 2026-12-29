@@ -8,8 +8,11 @@ import type { ScopedLogger } from '../../kernel/logger'
  * Short codes are LAN-only discovery keys (docs/04 §6.2.1). While a room is
  * open the host multicasts a small JSON datagram (no secret, no ticket) on the
  * local network so a member who only typed six characters can find the room's
- * LAN control port. The announcement carries no EasyTier network secret:
- * cross-network joins still need the full signed `MCL1.` ticket.
+ * LAN control port. The announcement is plaintext and carries no EasyTier
+ * network secret: cross-network joins still need the full signed `MCL1.`
+ * ticket. Anyone on the same LAN who can receive this multicast learns the code
+ * and can join the LAN control plane; treat that as the Minecraft LAN trust
+ * boundary, not as a secret channel.
  */
 
 export const ROOM_DISCOVERY_GROUP = '224.0.2.60'

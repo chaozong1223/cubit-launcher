@@ -15,6 +15,12 @@ export const TICKET_VERSION = 1
 export const TICKET_PREFIX = 'MCL1'
 export const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
 export const MAX_TICKET_BYTES = 2048
+/**
+ * The invite holds at most four endpoints (WAN, LAN and the highest-priority
+ * relays). Both the issuer and the parser enforce this shared limit so a host
+ * cannot sign an invite that members will reject as malformed.
+ */
+export const MAX_TICKET_ENDPOINTS = 4
 export const MAX_CLOCK_SKEW_SECONDS = 300
 export const DEFAULT_TICKET_TTL_SECONDS = 600
 
@@ -211,6 +217,12 @@ export interface IssuedTicket {
 }
 
 export function issueTicket(input: IssueTicketInput): IssuedTicket {
+  if (input.endpoints.length === 0 || input.endpoints.length > MAX_TICKET_ENDPOINTS) {
+    throw new LinkError(
+      'INTERNAL',
+      `ticket endpoints must be 1-${MAX_TICKET_ENDPOINTS}, got ${input.endpoints.length}`,
+    )
+  }
   const now = input.now ?? Math.floor(Date.now() / 1000)
   const payload: TicketPayload = {
     v: TICKET_VERSION,
@@ -340,7 +352,11 @@ function validatePayloadShape(payload: TicketPayload, code: string): void {
   if (!payload.net || typeof payload.net.name !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(payload.net.secret)) {
     throw new LinkError('TICKET_MALFORMED', 'net secret')
   }
-  if (!Array.isArray(payload.endpoints) || payload.endpoints.length === 0 || payload.endpoints.length > 4) {
+  if (
+    !Array.isArray(payload.endpoints) ||
+    payload.endpoints.length === 0 ||
+    payload.endpoints.length > MAX_TICKET_ENDPOINTS
+  ) {
     throw new LinkError('TICKET_MALFORMED', 'endpoints')
   }
   for (const endpoint of payload.endpoints) {

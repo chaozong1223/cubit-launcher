@@ -5,6 +5,7 @@ import {
   parseTicket,
   deriveCode,
   shortInvite,
+  MAX_TICKET_ENDPOINTS,
   type TicketTunnel,
 } from '../ticket'
 
@@ -95,5 +96,17 @@ describe('invite ticket', () => {
     expect(() => parseTicket('MCL1.ABC123.@@@.@@@')).toThrowError(
       expect.objectContaining({ code: 'TICKET_MALFORMED' }),
     )
+  })
+
+  it('refuses to issue a ticket with more endpoints than the shared limit', () => {
+    const room = identity()
+    const endpoints = Array.from({ length: MAX_TICKET_ENDPOINTS + 1 }, (_, index) => ({
+      kind: 'relay' as const,
+      host: `relay-${index}.example`,
+      port: 11010,
+    }))
+    expect(() =>
+      issueTicket({ identity: room, endpoints, tunnel, now: 1_800_000_000 }),
+    ).toThrowError(expect.objectContaining({ code: 'INTERNAL' }))
   })
 })

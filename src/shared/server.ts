@@ -15,11 +15,17 @@ import { defineContract } from './kernel'
 export const ServerState = z.enum(['stopped', 'starting', 'running', 'stopping', 'crashed'])
 export type ServerState = z.infer<typeof ServerState>
 
+export const ServerLoader = z.enum(['vanilla', 'forge', 'neoforge', 'fabric', 'quilt'])
+export type ServerLoader = z.infer<typeof ServerLoader>
+
 export const ServerInfoSchema = z.object({
   id: z.string(),
   name: z.string(),
   versionId: z.string(),
   mcVersion: z.string().nullable(),
+  loader: ServerLoader,
+  /** Loader version (e.g. 47.4.23); null for vanilla. */
+  loaderVersion: z.string().nullable(),
   port: z.number().int(),
   memoryMb: z.number().int(),
   onlineMode: z.boolean(),
@@ -60,10 +66,6 @@ export const ServerCommandInputSchema = z.object({
   command: z.string().min(1).max(512),
 })
 export type ServerCommandInput = z.infer<typeof ServerCommandInputSchema>
-
-/** A version that can be turned into a server (vanilla jar or loader installer). */
-export const ServerLoader = z.enum(['vanilla', 'forge', 'neoforge', 'fabric', 'quilt'])
-export type ServerLoader = z.infer<typeof ServerLoader>
 
 export const ServerVersionSchema = z.object({
   id: z.string(),

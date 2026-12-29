@@ -47,6 +47,7 @@ export function ServerPage() {
       const room = await backend.link.shareServer({
         port: server.port,
         mcVersion: server.mcVersion,
+        loader: server.loader,
       })
       setSharedRoom(room)
       setNotice(`已分享：6 位短码 ${room.code}（同局域网）；跨网请复制完整邀请码`)
@@ -64,7 +65,24 @@ export function ServerPage() {
   }
 
   const copySharedTicket = async (): Promise<void> => {
+    if (!sharedRoom) return
+    setError(null)
     try {
+      const current = await backend.link.status()
+      if (
+        !current ||
+        current.code !== sharedRoom.code ||
+        current.expiresAt !== sharedRoom.expiresAt ||
+        current.role !== 'host'
+      ) {
+        setError({
+          kind: 'error',
+          title: '房间已变更',
+          detail: '当前联机房间已经不是这个服务器分享的房间，请在服务器页重新点「分享到联机」。',
+          retryable: false,
+        })
+        return
+      }
       const result = await backend.link.copyInvite()
       const ok = await copyToClipboard(result.ticket)
       setNotice(ok ? '完整邀请码已复制（跨网加入用）' : '复制失败，请手动选中复制')
@@ -319,6 +337,16 @@ export function ServerPage() {
               <Button variant="primary" icon="copy" onClick={() => void copySharedTicket()}>复制完整邀请码</Button>
             </div>
           </div>
+          {sharedRoom.error ? (
+            <div className="nw-inline-error" style={{ marginTop: 10 }}>
+              分享返回错误：{sharedRoom.error.message}（{sharedRoom.error.code}）
+              {sharedRoom.error.code === 'TUNNEL_FAILED' ||
+              sharedRoom.error.code.startsWith('TUNNEL_') ||
+              sharedRoom.error.code === 'RELAY_REQUIRED'
+                ? ' —— 跨网完整邀请码可能不可用，当前可能仅局域网可用。'
+                : ''}
+            </div>
+          ) : null}
         </Card>
       ) : null}
 

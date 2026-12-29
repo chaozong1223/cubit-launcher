@@ -97,13 +97,17 @@ function RoomView({ room, isHost, onCopyTicket, onCopyCode, onLeave, onEnter, bu
             <div className="invite-box__label">6 位短码 · 仅同一局域网</div>
             <div className="invite-code">{room.code}</div>
             <div className="invite-box__hint">
-              同局域网好友在「加入房间」输入这 6 位码；跨网请复制完整邀请码（形如 MCL1.… · 有效期至 {room.expiresAt ? new Date(room.expiresAt).toLocaleString('zh-CN') : '长期'}）
+              {isHost
+                ? `同局域网好友在「加入房间」输入这 6 位码；跨网请复制完整邀请码（形如 MCL1.… · 有效期至 ${room.expiresAt ? new Date(room.expiresAt).toLocaleString('zh-CN') : '长期'}）`
+                : '房主可把 6 位短码（同局域网）或完整邀请码（跨网）发给朋友。'}
             </div>
           </div>
-          <div className="row gap-8" style={{ flexWrap: 'wrap' }}>
-            <Button variant="secondary" icon="copy" onClick={onCopyCode}>复制 6 位短码</Button>
-            <Button variant="primary" icon="copy" onClick={onCopyTicket}>复制完整邀请码</Button>
-          </div>
+          {isHost ? (
+            <div className="row gap-8" style={{ flexWrap: 'wrap' }}>
+              <Button variant="secondary" icon="copy" onClick={onCopyCode}>复制 6 位短码</Button>
+              <Button variant="primary" icon="copy" onClick={onCopyTicket}>复制完整邀请码</Button>
+            </div>
+          ) : null}
         </div>
 
         <div className="nw-room-meta">
@@ -152,7 +156,9 @@ function RoomView({ room, isHost, onCopyTicket, onCopyCode, onLeave, onEnter, bu
 
         <div className="room-actions">
           <Button variant="primary" size="lg" icon="play" onClick={onEnter} loading={busy}>{enterLabel}</Button>
-          <Button variant="secondary" size="lg" icon="copy" onClick={onCopyTicket}>复制完整邀请码</Button>
+          {isHost ? (
+            <Button variant="secondary" size="lg" icon="copy" onClick={onCopyTicket}>复制完整邀请码</Button>
+          ) : null}
           <Button variant="danger-ghost" size="lg" icon="close" onClick={onLeave} disabled={busy}>关闭房间</Button>
         </div>
       </Card>
@@ -622,7 +628,7 @@ export function LinkPage() {
                   <Button size="sm" variant="secondary" icon="info" onClick={() => setGuideOpen(true)}>显示进世界步骤</Button>
                 ) : null}
                 <div id="link-room">
-                  <RoomView room={room} isHost={role === 'host'} onCopyTicket={copyInvite} onCopyCode={copyShortCode} onLeave={() => void run(() => backend.link.leave())} onEnter={enterWorld} busy={busy || starting} enterLabel={premium ? '启动游戏并进服' : '启动游戏并进入多人菜单'} publicEndpoint={publicEndpoint} relayCount={relayCount} />
+                  <RoomView room={room} isHost={room.role ? room.role === 'host' : role === 'host'} onCopyTicket={copyInvite} onCopyCode={copyShortCode} onLeave={() => void run(() => backend.link.leave())} onEnter={enterWorld} busy={busy || starting} enterLabel={premium ? '启动游戏并进服' : '启动游戏并进入多人菜单'} publicEndpoint={publicEndpoint} relayCount={relayCount} />
                 </div>
               </>
             ) : null}

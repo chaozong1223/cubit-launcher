@@ -267,6 +267,8 @@ export class ServerService {
       name: meta.name,
       versionId: meta.versionId,
       mcVersion: meta.mcVersion,
+      loader: meta.loader ?? 'vanilla',
+      loaderVersion: meta.loaderVersion ?? null,
       port: meta.port,
       memoryMb: meta.memoryMb,
       onlineMode: meta.onlineMode,
@@ -634,9 +636,11 @@ export class ServerService {
   }
 
   /**
-   * Zips the server's mods/config into dataRoot/exports so a friend can drag the
-   * archive into the launcher and end up with exactly the same mod set.
-   * Uses the Windows built-in bsdtar (`tar -a` picks zip by extension).
+   * Export the server's mod set as a launcher-importable `.mrpack`.
+   *
+   * The archive contains `modrinth.index.json` (no `files` — nothing to
+   * download) plus `overrides/` with the server's mods/config, so dropping it
+   * into the launcher creates an instance with the exact same mods and loader.
    */
   async exportClientPack(id: string): Promise<{ path: string; files: number }> {
     const found = this.readonlyById(id)
@@ -647,29 +651,78 @@ export class ServerService {
     if (entries.length === 0) {
       throw new AppError('SERVER.NO_MODS', '服务器目录里没有 mods/config，无法导出客户端包')
     }
+    if (!found.meta.mcVersion) {
+      throw new AppError('SERVER.EXPORT_FAILED', '服务器缺少 MC 版本信息，无法生成整合包')
+    }
+    const LOADER_KEY: Record<ServerLoader, string | null> = {
+      vanilla: null,
+      forge: 'forge',
+      neoforge: 'neoforge',
+      fabric: 'fabric-loader',
+      quilt: 'quilt-loader',
+    }
+    const loaderKey = LOADER_KEY[found.meta.loader]
+    const dependencies: Record<string, string> = { minecraft: found.meta.mcVersion }
+    if (loaderKey && found.meta.loaderVersion) dependencies[loaderKey] = found.meta.loaderVersion
+
     const exportsDir = path.join(this.options.dataRoot, 'exports')
-    fs.mkdirSync(exportsDir, { recursive: true })
+    const staging = path.join(exportsDir, `.pack-${found.meta.id}`)
+    fs.rmSync(staging, { recursive: true, force: true })
+    fs.mkdirSync(path.join(staging, 'overrides'), { recursive: true })
+    fs.writeFileSync(
+      path.join(staging, 'modrinth.index.json'),
+      JSON.stringify(
+        {
+          formatVersion: 1,
+          game: 'minecraft',
+          versionId: found.meta.name,
+          name: found.meta.name,
+          summary: '从本地服务器导出的客户端包',
+          files: [],
+          dependencies,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    for (const entry of entries) {
+      fs.cpSync(path.join(found.dir, entry), path.join(staging, 'overrides', entry), {
+        recursive: true,
+      })
+    }
+
     const safe = found.meta.name.replace(/[\\/:*?"<>|]/g, '_')
-    const out = path.join(exportsDir, `${safe}-${found.meta.id}.zip`)
+    const zipPath = path.join(exportsDir, `${safe}-${found.meta.id}.zip`)
+    const out = zipPath.replace(/\.zip$/i, '.mrpack')
+    fs.rmSync(zipPath, { force: true })
     fs.rmSync(out, { force: true })
-    await new Promise<void>((resolve, reject) => {
-      const proc = spawn(
-        process.platform === 'win32' ? 'tar.exe' : 'tar',
-        ['-a', '-c', '-f', out, '-C', found.dir, ...entries],
-        { windowsHide: true },
-      )
-      let stderr = ''
-      proc.stderr?.on('data', (chunk: Buffer) => {
-        stderr += String(chunk)
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const proc = spawn(
+          process.platform === 'win32' ? 'tar.exe' : 'tar',
+          // Explicit entries keep names relative (no leading "./"), which is
+          // what isPackArchive/extractOverrides expect from a .mrpack.
+          ['-a', '-c', '-f', zipPath, '-C', staging, 'modrinth.index.json', 'overrides'],
+          { windowsHide: true },
+        )
+        let stderr = ''
+        proc.stderr?.on('data', (chunk: Buffer) => {
+          stderr += String(chunk)
+        })
+        proc.once('error', (error) =>
+          reject(new AppError('SERVER.EXPORT_FAILED', `打包失败：${error.message}`)),
+        )
+        proc.once('exit', (code) => {
+          if (code === 0) resolve()
+          else reject(new AppError('SERVER.EXPORT_FAILED', `打包失败：${stderr.slice(-400)}`))
+        })
       })
-      proc.once('error', (error) =>
-        reject(new AppError('SERVER.EXPORT_FAILED', `打包失败：${error.message}`)),
-      )
-      proc.once('exit', (code) => {
-        if (code === 0) resolve()
-        else reject(new AppError('SERVER.EXPORT_FAILED', `打包失败：${stderr.slice(-400)}`))
-      })
-    })
+      fs.renameSync(zipPath, out)
+    } finally {
+      fs.rmSync(zipPath, { force: true })
+      fs.rmSync(staging, { recursive: true, force: true })
+    }
     const files = countFiles(path.join(found.dir, 'mods'))
     this.options.log.info('server client pack exported', { id, path: out, files })
     return { path: out, files }

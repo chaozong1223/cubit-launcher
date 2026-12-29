@@ -48,7 +48,7 @@
 - 普通开房的世界端口来自 Minecraft「对局域网开放」的随机端口，`shareServer` 允许任意服务器端口；成员端口一律来自 `WELCOME`/`EVENT`，不再写死 25565（端口错配已修）。
 - `HostControl.listen(..., { allowLanCode: true })` 只用于 `lanIp` 监听；`aliasIp` 的隧道控制监听只接受长票里的随机 token，30-bit 短码无法通过隧道控制面鉴权。
 - 连续失败鉴权按 IP 计数：默认 5 次 / 60 秒窗口后锁定 60 秒（`maxAuthFailures` / `authWindowMs` / `authLockMs`）。
-- 找不到公告时返回 `ROOM_NOT_FOUND` 并提示「6 位短码仅限同一局域网，跨网请让房主复制完整邀请码（MCL1. 开头）」；不会假装 connected。
+- 找不到公告时抛出 `INVITE_INCOMPLETE`，UI/IPC 提示「6 位短码仅限同一局域网；跨网联机请粘贴完整邀请码」；不会假装 connected。
 
 ## 关键约束（t4 实测）
 
@@ -119,14 +119,14 @@ $env:MCL_REAL_TUNNEL='1'; npm.cmd --prefix mc-launcher exec vitest run src/main/
 $env:MCL_REAL_SHORTCODE='1'; npm.cmd --prefix mc-launcher exec vitest run src/main/modules/net/__tests__/real-shortcode-lan.test.ts --reporter=verbose
 ```
 
-2026-12-29 本机实测通过（1 passed，~1.8s）：短码 `0VVVE0` 发现/加入成功，世界端口 57010 → 变更到 57011 后成员均拿到并真实连通；未知短码 `ZZZZZZ` 报 `ROOM_NOT_FOUND` 且 `transport=none`。证据见 `docs/evidence/shortcode-lan-e2e.txt` 与 `docs/13-link-real-e2e.md` §6。
+2026-12-29 本机实测通过（1 passed，~1.8s）：短码 `EMKDHQ` 发现/加入成功，世界端口 57342 → 变更到 57343 后成员均拿到并真实连通；未知短码 `ZZZZZZ` 报 `INVITE_INCOMPLETE` 且 `transport=none`。证据见 `docs/evidence/shortcode-lan-e2e.txt` 与 `docs/13-link-real-e2e.md` §6。
 
 t64 实测结果与截图：`docs/08-p0-6-lan-e2e.md`、`docs/evidence/t64/`。
 
 ## 已知边界
 
-- 跨网 P2P/中继：编码、设置入口与降级链已完整，但**仍未在真实双网络验收**——需要一台公网中继或一次真实的端口映射才能跑通两端。
-- 6 位短码仅限同一局域网：跨网短码直接加入（含无状态注册/审批机制）未实现，跨网请用完整 `MCL1.` 邀请码；短码公告可被同局域网嗅探，安全边界是局域网 + 按 IP 限速，见 `docs/04` §6.2.4。
+- 跨网：两台设备经完整邀请码 + 社区中继实测通过（本机 WLAN + GitHub Actions windows-latest runner，见 `docs/13-link-real-e2e.md` §7）；但默认自动发现只给 `183.66.27.22:39409`（从该 Azure runner 不可达），静态 `public.easytier.top` / `public2.easytier.cn` 已失效——开箱即用的跨网仍依赖用户配置可达中继。WAN 直连、P2P 打洞、CGNAT 与实体第二台 PC 仍未验证。
+- 6 位短码仅限同一局域网：房主用明文 UDP 多播公告短码与控制端口，**同一局域网内能收到多播的客户端都可据此加入**（与 Minecraft LAN 世界同一信任域）。控制面按 IP 限速只统计失败 HELLO，不防同网嗅探或冒充，不作为安全边界；跨网短码不授予任何远程能力，跨网请用完整 `MCL1.` 邀请码（网络密钥为随机 256-bit）。见 `docs/04` §6.2.4。
 - 自动探测到的公网地址不一定可达：CGNAT 下探测结果照样是运营商边界地址，页面会明确提示而不是假装能用。
 - 离线账户无法用 `enterWorld` 的一键直连进原版 LAN 世界（Invalid session）；t64 用原版 LAN 浏览器完成真实进世界，闭环需正版账户或 main 侧 LAN 浏览器启动模式（见 `docs/08-p0-6-lan-e2e.md`）。
 - 多成员并发未压测；HostControl 支持 ≤8 成员。

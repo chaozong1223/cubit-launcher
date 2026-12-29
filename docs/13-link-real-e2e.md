@@ -116,7 +116,7 @@ npm.cmd --prefix mc-launcher exec vitest run src/main/modules/net/__tests__/real
 
 审计发现 6 位短码有两处缺陷，已按 `docs/04` §6.2.1 的两层模型修复：
 
-1. **安全模型回退**：`createRoomIdentity()` 的 `netSecret` 恢复为 `crypto.randomBytes(32)`，不再由 6 位短码派生；短码只在 LAN 发现公告与 LAN 控制面监听上使用独立的 `deriveLanJoinSecret(code)` token，隧道/alias 控制监听仍只接受长票里的随机 256-bit token。`HostControl` 对失败 HELLO 按 IP 限速（默认 5 次/60 秒锁定 60 秒）。
+1. **安全模型回退**：`createRoomIdentity()` 的 `netSecret` 恢复为 `crypto.randomBytes(32)`，不再由 6 位短码派生；短码只在 LAN 发现公告与 LAN 控制面监听上使用独立的 `deriveLanJoinSecret(code)` token，隧道/alias 控制监听仍只接受长票里的随机 256-bit token。`HostControl` 对失败 HELLO 按 IP 限速（默认 5 次/60 秒锁定 60 秒）；该限速只统计失败握手，**不防御能收到明文多播的同局域网客户端**，LAN 短码加入与 Minecraft LAN 世界同属“同网可信”边界。
 2. **端口错配**：6 位短码改为只在同一局域网有效——房主通过 UDP 多播 `224.0.2.60:4446` 公告短码与 LAN 控制面端口（无密钥），成员 `joinByCode()` 发现后建立控制面连接，世界端口一律由 `WELCOME`/`EVENT` 提供（普通开房是 Minecraft 随机端口，独立服可为任意端口）。跨网加入必须使用完整 `MCL1.` 邀请码。
 3. **顺带修正**：`shareServer()` 之前没有把已监听端口写入 `HostControl.world`，导致 `WELCOME` 里世界端口为空；现已在启动成员前 `setWorld({port,...})`。`join()` 的忙碌校验移到短码分支之前，已在房间时再按短码不会泄漏旧连接。UI 把「6 位短码（同局域网）」「完整邀请码（跨网）」拆成两个复制按钮并更新提示。
 
@@ -125,8 +125,8 @@ npm.cmd --prefix mc-launcher exec vitest run src/main/modules/net/__tests__/real
 | 测试 | 命令 | 结果 |
 |---|---|---|
 | 类型检查 | `npm.cmd run typecheck` | **通过**（exit 0） |
-| 全量检查 | `npm.cmd run check` | **通过**：Test Files 86 passed / 15 skipped；Tests 713 passed / 29 skipped |
-| 短码真实 LAN 端到端 | `MCL_REAL_SHORTCODE=1 npx vitest run src/main/modules/net/__tests__/real-shortcode-lan.test.ts --reporter=verbose` | **通过**（1 passed，1803ms）：真实 UDP 多播发现 + 真实 TCP 控制面；短码 `EMKDHQ` 加入成功，世界端口 `57342` 连通 `MCL-E2E-WORLD-OK`；房主改端口为 `57343` 后成员同步并连通 `MCL-E2E-WORLD-2-OK`；未知短码 `ZZZZZZ` 返回 `ROOM_NOT_FOUND`、`state=error, transport=none`；房主离开后成员收到断开。全程 `tunnel=null`、`tunnel.state=idle`。 |
+| 全量检查 | `npm.cmd run check` | **通过**：Test Files 87 passed / 15 skipped；Tests 720 passed / 29 skipped |
+| 短码真实 LAN 端到端 | `MCL_REAL_SHORTCODE=1 npx vitest run src/main/modules/net/__tests__/real-shortcode-lan.test.ts --reporter=verbose` | **通过**（1 passed，1803ms）：真实 UDP 多播发现 + 真实 TCP 控制面；短码 `EMKDHQ` 加入成功，世界端口 `57342` 连通 `MCL-E2E-WORLD-OK`；房主改端口为 `57343` 后成员同步并连通 `MCL-E2E-WORLD-2-OK`；未知短码 `ZZZZZZ` 返回 `INVITE_INCOMPLETE`、`state=error, transport=none`；房主离开后成员收到断开。全程 `tunnel=null`、`tunnel.state=idle`。 |
 | 真机 EasyTier 隧道（长票回归） | `MCL_REAL_TUNNEL=1 MCL_EASYTIER_BUNDLE=release/win-unpacked/resources/easytier npx vitest run src/main/modules/net/__tests__/real-tunnel.test.ts` | **通过**（1 passed，3278ms）：改用随机网络密钥后「WAN 端点 → 隧道 → 控制面 WELCOME」仍通过；结束后无 `easytier-core` 残留进程。 |
 
 证据文件：`docs/evidence/shortcode-lan-e2e.txt`。
@@ -135,8 +135,10 @@ npm.cmd --prefix mc-launcher exec vitest run src/main/modules/net/__tests__/real
 
 - 仍只验证了**同一台机器**上的 LAN 短码多播/控制面/端口连通（真实多播回环 + 真实 TCP）；两台物理设备之间的多播可达性（含多网卡/防火墙）与真实 Minecraft 客户端进服未在本轮复跑（`.e2e` 实例不存在，`MCL_REAL_LAN` 仍跳过）。
 - 6 位短码**跨网**加入已取消：没有注册服务器或房主审批机制时，30-bit 短码不能安全地充当远程能力凭证；跨网请发完整邀请码。
-- 仅中继仍为已知失败（§4）且 `real-relay.test.ts` 保持 `describe.skip`。
-- 真跨网/第二台设备、CGNAT、打包后 UI 双击验证仍见 §5。
+- 短码未做 10 分钟定时轮换：当前随房间存活（房间默认 12 h 自动关闭，房主可随时关闭）。
+- 同局域网安全边界：房主多播公告是明文，WELCOME 只用短码派生的对称 token 签名，同网窃听者可获得短码并正常加入或冒充房主控制面；这不是新的远程风险（隧道密钥已随机化），但若需要防同网攻击，需要另做协议增强（发现请求/响应不广播短码 + WELCOME 用房间 Ed25519 签名 + 房主确认），不在本次改动范围内。
+- 默认发现的中继 `183.66.27.22:39409` 从 GitHub Azure runner 不可达；房主配置社区中继 `tcp://us01.225284.xyz:11010` 的跨网路径已在 §7 实测通过（成员 `transport=relay`）。`real-relay.test.ts` 仍保持 `describe.skip`，§4 的“仅中继”复现实验未复跑。
+- 实体第二台 PC、真实 Minecraft 客户端跨网进服、CGNAT、打包后 UI 双击验证仍未完成（见 §5 与 §7.4）。
 
 ## 7. 2026-12-29 两台设备真实跨网验证（完整邀请码）
 

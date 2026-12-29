@@ -613,7 +613,7 @@ idle ──join──► resolving(ticket) ──verify──► connecting ─�
 
 | 层 | 形式 | 熵 | 用途 | 限制 |
 |---|---|---|---:|---|
-| **短码** | `MCL-XXXXXX`（6 位 Crockford Base32） | 30 bit | 显示、口头/手输、LAN UDP 发现 | 只用于同网发现；限速 5 次/分钟/IP；10 min 失效；跨网必须 ticket |
+| **短码** | `MCL-XXXXXX`（6 位 Crockford Base32） | 30 bit | 显示、口头/手输、LAN UDP 发现 | 只用于同网发现（LAN 明文多播、同网视为可信）；失败握手每 IP 5 次/60s 锁定 60s；随房间关闭失效（房间默认 12 h 自动关闭；未做 10 min 轮换）；跨网必须 ticket |
 | **完整 ticket** | `MCL1.<code>.<payload_b64u>.<sig_b64u>` | 256 bit（网络密钥）+ Ed25519 | 复制/粘贴、二维码、跨网加入 | 视为秘密；不写日志；过期/关闭即失效；长度约 700–900 B |
 
 > 02 NET-13 的“邀请码 ≥128 bit”由 **ticket 的网络密钥（32 B）** 满足；短码不是能力凭证，只是发现键。UI 必须把“复制邀请码”绑定到 ticket，短码只用于“同一局域网内输入”。
@@ -674,8 +674,8 @@ code = CrockfordBase32( SHA-256(roomId) )[0..6]
 
 #### 6.2.4 短码穷举与限速
 
-- 30 bit = 1,073,741,824 种；短码只作为 LAN 发现键，公告本身不含密钥或票据。当前实现（2026-12-29）：房主通过 UDP 多播 `224.0.2.60:4446` 公告短码/控制端口/版本，LAN 控制面只接受短码派生的 LAN-only token；EasyTier 网络密钥与长票控制 token 是随机 256-bit，绝不从短码派生。
-- 控制：失败 HELLO 按 IP 计数，默认每 IP 5 次/分钟窗口后锁定 60 s（`control.ts`）；房间 12 h 后自动关闭，房主可随时关闭。
+- 30 bit = 1,073,741,824 种；短码只作为 LAN 发现键，公告本身不含 EasyTier 网络密钥或票据。当前实现（2026-12-29）：房主通过 UDP 多播 `224.0.2.60:4446` **明文**公告短码/控制端口/版本，LAN 控制面只接受短码派生的 LAN-only token；EasyTier 网络密钥与长票控制 token 是随机 256-bit，绝不从短码派生。**同一局域网内能收到该多播的客户端都能拿到短码并算出 LAN token，因此 LAN 短码加入的信任边界是“同一局域网”（与 Minecraft LAN 世界同一信任域），不防御同网嗅探或冒充。**
+- 控制：失败 HELLO 按 IP 计数，默认 60 s 窗口内 5 次失败后锁定 60 s（`control.ts`）；该限速**只约束失败握手**，成功加入不计入，也不阻止能直接读到多播的局域网客户端；房间 12 h 后自动关闭，房主可随时关闭。
 - 跨网不走短码，必须 ticket（≥256 bit），不存在穷举问题。
 
 ### 6.3 控制协议（NDJSON over TCP）
@@ -726,7 +726,7 @@ code = CrockfordBase32( SHA-256(roomId) )[0..6]
 | `NETWORK_UNREACHABLE` | net | 是 | 无法连接到房主，请检查网络 | 重试/换中继/手动映射 |
 | `INVITE_INVALID` | link | 否 | 邀请码不正确或已过期 | 重新复制 |
 | `INVITE_EXPIRED` | link | 否 | 邀请码已过期（10 分钟） | 房主重新生成 |
-| `INVITE_INCOMPLETE` | link | 否 | 跨网联机需要完整邀请码，不是 6 位房间号 | 复制完整邀请 |
+| `INVITE_INCOMPLETE` | link | 否 | 6 位短码仅限同一局域网；跨网联机请粘贴完整邀请码 | 复制完整邀请 |
 | `TICKET_SIGNATURE_INVALID` | link | 否 | 邀请码被修改，无法验证 | 重新复制 |
 | `TICKET_MALFORMED` | link | 否 | 邀请码格式不正确 | 重新复制 |
 | `AUTH_FAILED` | link | 否 | 无法验证房间身份 | 重新加入/新邀请 |

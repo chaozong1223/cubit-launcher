@@ -219,12 +219,12 @@ powershell -ExecutionPolicy Bypass -File .\launch.ps1 --data-dir D:\mcl-data --m
 ### 10.1 创建房间（房主）
 
 1. 选择真实实例（版本/加载器会参与一致性检查）。
-2. 点「创建房间」；得到 6 位房间号 + `MCL-XXXXXX` 邀请码 + 完整 ticket。
-3. 复制邀请码给朋友；房间状态会显示成员/传输方式/隧道状态。
+2. 点「创建房间」；得到 6 位短码（仅同一局域网加入用）和完整 `MCL1.` 邀请码。
+3. 同一局域网把 6 位短码发给朋友；跨网必须复制完整邀请码发给朋友。房间状态会显示成员/传输方式/隧道状态。
 
 ### 10.2 加入房间（成员）
 
-1. 输入邀请码（短码或完整 ticket）。
+1. 同一局域网输入 6 位短码；跨网粘贴完整 `MCL1.` 邀请码（形如 `MCL1.XXXXXX.…` 的一整段）。
 2. 加入成功后，房间面板显示成员、ping、LAN 世界列表。
 3. 房主在游戏里“对局域网开放”后，发现器会读取实例 `logs/latest.log` 的端口；成员可“进入世界”，启动器用 1.20+ `--quickPlayMultiplayer host:port`（≤1.19 用 `--server/--port`）直连。
 
@@ -233,7 +233,7 @@ powershell -ExecutionPolicy Bypass -File .\launch.ps1 --data-dir D:\mcl-data --m
 设计顺序：**LAN 房间 → 直连 P2P → 中继 → 手动端口映射 → 只复制地址/外部工具**。
 
 - 隧道引擎为 EasyTier 2.7.0（LGPL-3.0，独立进程、运行时下载、固定 SHA-256、可关闭；不会静默提权/TUN）。
-- 跨网 P2P/中继是条件项：本机单出口 + Symmetric NAT，公共节点不可用，**L2 未闭环**。
+- 跨网：两台设备经完整邀请码 + 社区中继实测通过（本机 WLAN + GitHub Actions windows-latest runner，见 `docs/13-link-real-e2e.md` §7）；默认发现的中继 `183.66.27.22:39409` 从该外部网络不可达，静态 `public.easytier.top` / `public2.easytier.cn` 已失效。WAN 直连、P2P 打洞、CGNAT 仍未验证，开箱即用的跨网仍受默认中继可达性限制。
 - 失败时 UI 会显示原因/手动映射指引；不会无限转圈，也不会默认连公网中继。
 
 ### 10.4 当前限制（05 B5）
