@@ -37,7 +37,6 @@ build/extra/easytier/*.exe
 build/extra/easytier/*.dll
 build/extra/easytier/manifest.json
 
-# Local automation state / generated community report / obsolete icon backup
+# Local automation state / generated community report
 .github-triaged.json
 docs/community-digest.md
-build/icon-old.ico
