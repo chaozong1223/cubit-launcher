@@ -54,9 +54,11 @@ export function defaultEndpoints(): LoaderEndpoints {
       mc === '1.20.1'
         ? [
             `https://bmclapi2.bangbang93.com/neoforge/list/${encodeURIComponent(mc)}`,
+            `${BMCLAPI_MAVEN}/net/neoforged/forge/maven-metadata.xml`,
             `${NEOFORGE_MAVEN}/net/neoforged/forge/maven-metadata.xml`,
           ]
         : [
+            `https://bmclapi2.bangbang93.com/neoforge/list/${encodeURIComponent(mc)}`,
             `${BMCLAPI_MAVEN}/net/neoforged/neoforge/maven-metadata.xml`,
             `${NEOFORGE_MAVEN}/net/neoforged/neoforge/maven-metadata.xml`,
           ],
@@ -432,6 +434,7 @@ async function fetchFirst(
         totalTimeoutMs: 20_000,
         maxBytes: options.maxBytes,
         hashPinned: options.hashPinned,
+        allowMirrorRedirects: isBmclapiUrl(url),
       })
       return { text: response.text, url: response.finalUrl, index }
     } catch (error) {
@@ -451,7 +454,17 @@ async function fetchFirst(
   })
 }
 
-function sourceLabel(index: number): 'mirror' | 'official' {
+function isBmclapiUrl(raw: string): boolean {
+  try {
+    const host = new URL(raw).hostname.toLowerCase()
+    return host === 'bmclapi2.bangbang93.com' || host === 'bmclapi.bangbang93.com'
+  } catch {
+    return false
+  }
+}
+
+function sourceLabel(index: number, url: string): 'mirror' | 'official' {
+  if (isBmclapiUrl(url)) return 'mirror'
   return index === 0 ? 'mirror' : 'official'
 }
 
@@ -494,7 +507,7 @@ export async function listLoaderVersions(
       type === 'fabric'
         ? parseFabricList(JSON.parse(response.text))
         : parseQuiltList(JSON.parse(response.text))
-    source = type === 'fabric' ? sourceLabel(response.index) : 'official'
+    source = type === 'fabric' ? sourceLabel(response.index, urls[response.index] ?? '') : 'official'
   } else if (type === 'forge') {
     const urls = deps.endpoints.forgeList(mcVersion)
     let lastError: unknown = null
@@ -517,7 +530,7 @@ export async function listLoaderVersions(
         } else {
           versions = parseForgeList(JSON.parse(text), mcVersion, deps.endpoints)
         }
-        source = sourceLabel(index)
+        source = sourceLabel(index, urls[index] ?? '')
         break
       } catch (error) {
         lastError = error
@@ -551,7 +564,7 @@ export async function listLoaderVersions(
           recommended: false,
           installer: buildNeoForgeInstaller(mcVersion, pair.version, deps.endpoints),
         }))
-        source = sourceLabel(index)
+        source = sourceLabel(index, urls[index] ?? '')
         break
       } catch (error) {
         lastError = error
@@ -626,7 +639,13 @@ export async function fetchLoaderProfile(
       details: { url: response.url, id: json.id ?? null, inheritsFrom: json.inheritsFrom ?? null },
     })
   }
-  return { json, source: type === 'fabric' ? sourceLabel(response.index) : 'official' }
+  return {
+    json,
+    source:
+      type === 'fabric'
+        ? sourceLabel(response.index, urls[response.index] ?? '')
+        : 'official',
+  }
 }
 
 /** Reads the official `.sha1` for an installer (fallback when the list has none). */

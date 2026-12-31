@@ -3,8 +3,8 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CoreError } from '../errors'
-import { nodeFsPort } from '../ports'
-import { assertSafeEntryName, crc32, extractZip, ZipArchive } from '../zip/reader'
+import { nodeFsPort, type FsPort } from '../ports'
+import { assertSafeEntryName, crc32, extractZip, openZipFile, ZipArchive } from '../zip/reader'
 import { extractNatives, type NativePlan } from '../launch/natives'
 import { makeTempRoot } from '../__tests__/helpers'
 
@@ -162,6 +162,68 @@ describe('ZipArchive', () => {
     expect(result.written.sort()).toEqual(['dir/a.dll', 'notes.txt'])
     expect(fs.readFileSync(path.join(root, 'dir', 'a.dll'), 'utf8')).toBe('dll')
     expect(fs.existsSync(path.join(root, 'META-INF'))).toBe(false)
+  })
+
+  it('reads a file-backed archive through readRange without loading the whole file', () => {
+    const root = tempRoot()
+    const file = path.join(root, 'pack.zip')
+    fs.writeFileSync(
+      file,
+      buildZip([
+        { name: 'a.txt', data: 'hello' },
+        { name: 'big.bin', data: Buffer.alloc(64 * 1024, 7), method: 8 },
+      ]),
+    )
+    const base = nodeFsPort()
+    let wholeReads = 0
+    let rangeReads = 0
+    const port: FsPort = {
+      ...base,
+      readBytes(target) {
+        wholeReads += 1
+        return base.readBytes(target)
+      },
+      readRange(target, offset, length) {
+        rangeReads += 1
+        return base.readRange!(target, offset, length)
+      },
+    }
+    const archive = openZipFile(port, file, {
+      maxArchiveSize: 1024 * 1024,
+      maxEntrySize: 128 * 1024,
+    })
+    expect(archive.isFileBacked).toBe(true)
+    expect(archive.entries.map((entry) => entry.name)).toEqual(['a.txt', 'big.bin'])
+    expect(archive.read('a.txt').toString()).toBe('hello')
+    expect(archive.read('big.bin').length).toBe(64 * 1024)
+    expect(wholeReads).toBe(0)
+    expect(rangeReads).toBeGreaterThan(2)
+    expect(() => openZipFile(port, file, { maxArchiveSize: 16 })).toThrowError(/larger than/i)
+  })
+
+  it('streams a file-backed entry into a writable and still verifies CRC', async () => {
+    const root = tempRoot()
+    const file = path.join(root, 'stream.zip')
+    const payload = 'streaming payload '.repeat(5000)
+    fs.writeFileSync(
+      file,
+      buildZip([
+        { name: 'key.txt', data: payload, method: 8 },
+        { name: 'bad.txt', data: 'corrupt me', crcOverride: 12345 },
+      ]),
+    )
+    const base = nodeFsPort()
+    const archive = openZipFile(base, file, { maxEntrySize: 1024 * 1024 })
+    const entry = archive.entry('key.txt')!
+    const target = path.join(root, 'out.txt')
+    const written = await archive.extractEntryTo(entry, base.createBinaryWriteStream!(target))
+    expect(written).toBe(payload.length)
+    expect(fs.readFileSync(target, 'utf8')).toBe(payload)
+
+    const bad = archive.entry('bad.txt')!
+    await expect(
+      archive.extractEntryTo(bad, base.createBinaryWriteStream!(path.join(root, 'bad-out.txt'))),
+    ).rejects.toThrowError(/checksum/)
   })
 })
 

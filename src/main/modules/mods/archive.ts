@@ -49,12 +49,20 @@ export async function extractOverrides(
       continue
     }
     const target = safeEntryPath(destination, relative)
-    const data = archive.readEntry(entry)
     fs.mkdirp(path.dirname(target))
-    fs.writeBytes(target, data)
+    let size: number
+    if (archive.isFileBacked && fs.createBinaryWriteStream) {
+      // Big override entries (resource packs, models) are streamed straight to
+      // the temp directory; only the file being read is buffered in chunks.
+      size = await archive.extractEntryTo(entry, fs.createBinaryWriteStream(target))
+    } else {
+      const data = archive.readEntry(entry)
+      fs.writeBytes(target, data)
+      size = data.length
+    }
     written += 1
-    bytes += data.length
-    options.onEntry?.(relative, data.length)
+    bytes += size
+    options.onEntry?.(relative, size)
   }
   return { written, bytes }
 }

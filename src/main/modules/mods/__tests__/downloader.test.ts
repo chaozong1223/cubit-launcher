@@ -12,6 +12,7 @@ import { nodeFsPort } from '../../../core/ports'
 import {
   createHttpsDownloader,
   downloadVerified,
+  MAX_PACK_FILE_BYTES,
   PACK_CHUNK_THRESHOLD_BYTES,
   planPackChunkRanges,
   sha512,
@@ -181,6 +182,13 @@ async function startRangeServer(payload: Buffer, mode: RangeMode = 'honour', chu
 }
 
 describe('planPackChunkRanges', () => {
+  it('allows single pack files up to 512 MiB so legit large resource packs fit', () => {
+    // 方可梦 2.2 ships a 341,632,899-byte resource pack; the old 256 MiB cap
+    // failed the import near the end.
+    expect(MAX_PACK_FILE_BYTES).toBeGreaterThanOrEqual(512 * 1024 * 1024)
+    expect(planPackChunkRanges(341_632_899)).toHaveLength(6)
+  })
+
   it('splits only files >= 4 MiB into 2 MiB+ ranges, at most 6 pieces, covering the whole file', () => {
     expect(planPackChunkRanges(0)).toEqual([])
     expect(planPackChunkRanges(1024)).toEqual([{ start: 0, end: 1023 }])

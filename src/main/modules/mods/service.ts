@@ -1016,14 +1016,28 @@ export class ModsModuleService {
         )
       }
       if (!loaderProfile) {
+        const loaderLabel =
+          manifest.loader.type === 'neoforge'
+            ? 'NeoForge'
+            : manifest.loader.type === 'forge'
+              ? 'Forge'
+              : manifest.loader.type === 'fabric'
+                ? 'Fabric'
+                : 'Quilt'
+        const needsInstaller =
+          manifest.loader.type === 'neoforge' || manifest.loader.type === 'forge'
+        const installHint =
+          `请先到「下载」页选择 Minecraft ${manifest.mcVersion ?? '对应版本'} → 加载器类型 ${loaderLabel} → 版本 ${manifest.loader.version} 并安装` +
+          (needsInstaller ? '（若提示安装器没有可校验 SHA1，需勾选“允许无上游哈希的安装器”）' : '') +
+          '，安装完成后再重新导入整合包'
         failUnwrapping(
           'MODS.LOADER_NOT_INSTALLED',
-          `未找到整合包所需的 ${manifest.loader.type} ${manifest.loader.version} 加载器（Minecraft ${manifest.mcVersion ?? '未知'}）；请先安装该加载器后再导入`,
+          `未找到整合包所需的 ${manifest.loader.type} ${manifest.loader.version} 加载器（Minecraft ${manifest.mcVersion ?? '未知'}）；${installHint}`,
           {
             type: manifest.loader.type,
             version: manifest.loader.version,
             mcVersion: manifest.mcVersion,
-            hint: '在“版本/加载器”页安装该加载器；导入不会回退到原版启动。',
+            hint: installHint,
           },
         )
       }

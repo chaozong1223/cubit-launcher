@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { LoaderHttp } from '../core/http'
+import { isPrivateNetworkHost, LoaderHttp } from '../core/http'
 import {
+  defaultEndpoints,
   fetchInstallerSha1,
   fetchLoaderProfile,
   listLoaderVersions,
@@ -232,5 +233,63 @@ describe('metadata fetching + cache', () => {
 
     const neo = buildNeoForgeInstaller('1.20.1', '47.1.106', localEndpoints(local))
     expect(await fetchInstallerSha1(meta, neo, { allowMirror: true, timeoutMs: 1_500 })).toBeNull()
+  })
+})
+
+describe('NeoForge mirror metadata', () => {
+  it('uses the BMCLAPI NeoForge JSON list first and parses 21.1.268', () => {
+    const endpoints = defaultEndpoints()
+    expect(endpoints.neoList('1.21.1')[0]).toBe(
+      'https://bmclapi2.bangbang93.com/neoforge/list/1.21.1',
+    )
+    expect(endpoints.neoList('1.21.1')).toContain(
+      'https://bmclapi2.bangbang93.com/maven/net/neoforged/neoforge/maven-metadata.xml',
+    )
+    const pairs = parseNeoForgeList(
+      [
+        {
+          _id: 'x',
+          rawVersion: 'neoforge-21.1.269',
+          __v: 0,
+          installerPath: '/maven/x',
+          mcversion: '1.21.1',
+          version: '21.1.269',
+        },
+        {
+          _id: 'y',
+          rawVersion: 'neoforge-21.1.268',
+          __v: 0,
+          installerPath: '/maven/y',
+          mcversion: '1.21.1',
+          version: '21.1.268',
+        },
+      ],
+      '1.21.1',
+    )
+    expect(pairs).toEqual([
+      { version: '21.1.269', rawVersion: 'neoforge-21.1.269' },
+      { version: '21.1.268', rawVersion: 'neoforge-21.1.268' },
+    ])
+  })
+
+  it('guards relaxed mirror metadata redirects against private targets', async () => {
+    const local = await startServer()
+    server = local
+    local.route('/redirect-private', (res) => {
+      res.writeHead(302, { location: 'https://10.0.0.1/secret' })
+      res.end()
+    })
+    const http = new LoaderHttp({
+      userAgent: 'mc-launcher/0.1.0 (+https://example.test; test@example.test)',
+      allowInsecureHosts: ['127.0.0.1'],
+    })
+    await expect(
+      http.fetchText(`${local.baseUrl}/redirect-private`, { allowMirrorRedirects: true }),
+    ).rejects.toThrow(/untrusted redirect host/)
+    expect(isPrivateNetworkHost('127.0.0.1')).toBe(true)
+    expect(isPrivateNetworkHost('10.0.0.1')).toBe(true)
+    expect(isPrivateNetworkHost('192.168.1.20')).toBe(true)
+    expect(isPrivateNetworkHost('169.254.169.254')).toBe(true)
+    expect(isPrivateNetworkHost('bmclapi16.sakura.sld.tw')).toBe(false)
   })
 })

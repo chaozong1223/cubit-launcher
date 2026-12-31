@@ -26,6 +26,11 @@ export interface FsPort {
   readDir(target: string): string[]
   readText(target: string): string
   readBytes(target: string): Buffer
+  /**
+   * Optional random-access read used for large ZIP archives. Reading only the
+   * requested range keeps a multi-GB archive out of a single Node Buffer.
+   */
+  readRange?(target: string, offset: number, length: number): Buffer
   realpath(target: string): string
   mkdirp(target: string): void
   writeTextAtomic(target: string, contents: string): void
@@ -36,6 +41,8 @@ export interface FsPort {
   remove(target: string): void
   copyFile(from: string, to: string): void
   createWriteStream(target: string): Writable
+  /** Optional binary (truncating) write stream for bounded-memory extraction. */
+  createBinaryWriteStream?(target: string): Writable
   tmpdir(): string
 }
 
@@ -113,6 +120,25 @@ export function nodeFsPort(): FsPort {
     readBytes(target) {
       return fs.readFileSync(target)
     },
+    readRange(target, offset, length) {
+      if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0) {
+        throw new RangeError(`invalid read range: offset=${offset} length=${length}`)
+      }
+      if (length === 0) return Buffer.alloc(0)
+      const fd = fs.openSync(target, 'r')
+      try {
+        const output = Buffer.allocUnsafe(length)
+        let filled = 0
+        while (filled < length) {
+          const count = fs.readSync(fd, output, filled, length - filled, offset + filled)
+          if (count <= 0) throw new Error(`unexpected end of file while reading ${target}`)
+          filled += count
+        }
+        return output
+      } finally {
+        fs.closeSync(fd)
+      }
+    },
     realpath(target) {
       try {
         return fs.realpathSync.native(target)
@@ -173,6 +199,10 @@ export function nodeFsPort(): FsPort {
     createWriteStream(target) {
       fs.mkdirSync(path.dirname(target), { recursive: true })
       return fs.createWriteStream(target, { flags: 'a', encoding: 'utf8' })
+    },
+    createBinaryWriteStream(target) {
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      return fs.createWriteStream(target, { flags: 'w' })
     },
     tmpdir() {
       return fs.mkdtempSync(path.join(process.env.TEMP ?? process.env.TMP ?? '.', 'mcl-'))

@@ -36,6 +36,13 @@ export interface FetchOptions {
   maxBytes?: number
   /** When true, redirects may leave the host allowlist (hash is verified later). */
   hashPinned?: boolean
+  /**
+   * BMCLAPI balances its metadata/CDN endpoints across rotating hosts
+   * (`bmclapiN.sakura.sld.tw`, `bmclapiN.mcsw.io`, …); a fixed allowlist breaks
+   * it. Metadata carries no hash, so redirects stay https-only, are capped at
+   * 3 hops and refuse private/loopback targets.
+   */
+  allowMirrorRedirects?: boolean
 }
 
 export interface DownloadSource {
@@ -94,6 +101,26 @@ function hostMatches(hostname: string, patterns: string[]): boolean {
 
 export function isTrustedLoaderHost(hostname: string): boolean {
   return hostMatches(hostname, [...OFFICIAL_HOSTS, ...MIRROR_HOSTS])
+}
+
+/** Rejects literal private/loopback hosts on relaxed mirror redirects (SSRF guard). */
+export function isPrivateNetworkHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true
+  if (host === '::' || host === '::1') return true
+  if (host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) return true
+  if (host.startsWith('::ffff:')) return isPrivateNetworkHost(host.slice('::ffff:'.length))
+  const octets = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+  if (!octets) return false
+  const a = Number(octets[1])
+  const b = Number(octets[2])
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  return false
 }
 
 function parseUrl(raw: string): URL {
@@ -241,7 +268,18 @@ export class LoaderHttp {
           response.stream.resume()
           const next = new URL(location, current)
           this.assertScheme(next)
-          if (!options.hashPinned && !this.isAllowedHost(next.hostname)) {
+          const relaxed = Boolean(options.allowMirrorRedirects) && !options.hashPinned
+          const privateTarget =
+            relaxed &&
+            !hostMatches(next.hostname, this.allowInsecure) &&
+            isPrivateNetworkHost(next.hostname)
+          if (!options.hashPinned && !options.allowMirrorRedirects && !this.isAllowedHost(next.hostname)) {
+            throw new LoaderError('LOADER.META_UNAVAILABLE', {
+              message: `untrusted redirect host: ${next.hostname}`,
+              details: { from: current, to: next.toString() },
+            })
+          }
+          if (privateTarget) {
             throw new LoaderError('LOADER.META_UNAVAILABLE', {
               message: `untrusted redirect host: ${next.hostname}`,
               details: { from: current, to: next.toString() },

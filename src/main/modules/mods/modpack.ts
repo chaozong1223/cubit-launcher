@@ -231,19 +231,27 @@ export function readPackManifest(fs: FsPort, archive: ZipArchive): PackManifest 
  */
 export const PACK_ENTRY_EXTENSIONS = ['.mrpack', '.zip'] as const
 
-/** 内层整合包的体积上限；默认 ZIP limits 的 512 MB 单条目上限不够用。 */
-export const PACK_ZIP_MAX_BYTES = 2 * 1024 * 1024 * 1024
+/**
+ * 整合包 zip 的体积上限：非 zip64 格式的 32 位偏移本来最多寻址 4 GiB，
+ * 读取走文件随机访问（不再整包塞进单个 Buffer），因此这个上限可以被真实验证。
+ */
+export const PACK_ZIP_MAX_BYTES = 4 * 1024 * 1024 * 1024
+/**
+ * 单个条目的解压上限。真实整合包里最大的条目是资源包（实测约 830 MiB），
+ * 所以 1 GiB 足够，同时仍挡住声明体积异常的膨胀炸弹。
+ */
+export const PACK_ZIP_MAX_ENTRY_BYTES = 1024 * 1024 * 1024
 
 /**
  * Limits for anything that *is* a modpack (or wraps one).
  *
  * The default 512 MB per-entry cap exists to stop zip bombs, but a modpack
- * legitimately ships one huge inner archive. Raising the two size caps for
- * this code path keeps the entry-count / total-expansion guards intact.
+ * legitimately ships one huge inner archive. Raising the caps for this code
+ * path keeps the entry-count / total-expansion guards intact.
  */
 export const PACK_ZIP_LIMITS: Partial<ZipLimits> = {
   maxArchiveSize: PACK_ZIP_MAX_BYTES,
-  maxEntrySize: PACK_ZIP_MAX_BYTES,
+  maxEntrySize: PACK_ZIP_MAX_ENTRY_BYTES,
 }
 
 export function isPackArchive(archive: ZipArchive): boolean {
@@ -271,9 +279,8 @@ export interface OpenedPackArchive {
 /**
  * Open a pack file, transparently unwrapping one launcher-installer layer.
  *
- * The inner archive is written to `tempDir` (the caller owns cleanup) because
- * the ZIP reader works on a Buffer; 600 MB packs would otherwise pin both the
- * outer and the decompressed copy in memory for the whole import.
+ * The inner archive is written to `tempDir` (the caller owns cleanup) so a
+ * wrapped 600 MB pack does not stay pinned in memory for the whole import.
  */
 export function openPackArchive(
   fs: FsPort,

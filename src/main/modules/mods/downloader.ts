@@ -3,7 +3,13 @@ import https from 'node:https'
 import { JobCancelledError } from '../../core/job/kernel'
 import { AppError } from '@shared/errors'
 
-export const MAX_PACK_FILE_BYTES = 256 * 1024 * 1024
+/**
+ * Single downloadable pack file cap. Real packs ship big resource/music packs:
+ * `方可梦-未完成的旅途-2.2-魔改` alone has files of ~326 MiB and ~281 MiB, so
+ * the old 256 MiB cap rejected valid files mid-import. Matches the 512 MiB cap
+ * used when installing a single local mod/resource pack file.
+ */
+export const MAX_PACK_FILE_BYTES = 512 * 1024 * 1024
 
 export interface FileDownloadOptions {
   /** Aborts the HTTP body read (modpack import job cancellation). */

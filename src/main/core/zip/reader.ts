@@ -1,4 +1,6 @@
 import path from 'node:path'
+import { Readable, Transform, type Writable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import zlib from 'node:zlib'
 import { CoreError } from '../errors'
 import type { FsPort } from '../ports'
@@ -163,37 +165,105 @@ export function safeEntryPath(destination: string, entryName: string): string {
   return resolved
 }
 
+interface ZipByteSource {
+  readonly size: number
+  read(offset: number, length: number): Buffer
+}
+
+class BufferZipSource implements ZipByteSource {
+  readonly size: number
+
+  constructor(private readonly buffer: Buffer) {
+    this.size = buffer.length
+  }
+
+  read(offset: number, length: number): Buffer {
+    if (offset < 0 || length < 0 || offset + length > this.buffer.length) {
+      throw new CoreError('ARCHIVE.INVALID', { message: 'read outside archive' })
+    }
+    return this.buffer.subarray(offset, offset + length)
+  }
+}
+
+/** File-backed archive: only the central directory and active entry are read. */
+class FileZipSource implements ZipByteSource {
+  readonly size: number
+
+  constructor(
+    private readonly fs: FsPort,
+    private readonly file: string,
+    size: number,
+  ) {
+    this.size = size
+  }
+
+  read(offset: number, length: number): Buffer {
+    const readRange = this.fs.readRange
+    if (!readRange) {
+      throw new CoreError('ARCHIVE.INVALID', { message: 'random access is unavailable' })
+    }
+    if (offset < 0 || length < 0 || offset + length > this.size) {
+      throw new CoreError('ARCHIVE.INVALID', { message: 'entry data outside file' })
+    }
+    return readRange.call(this.fs, this.file, offset, length)
+  }
+}
+
+/** Guards against a corrupt central-directory size triggering a huge allocation. */
+const MAX_CENTRAL_DIRECTORY_BYTES = 128 * 1024 * 1024
+
 export class ZipArchive {
   readonly entries: ZipEntry[]
-  private readonly buffer: Buffer
+  private readonly source: ZipByteSource
   private readonly byName: Map<string, ZipEntry>
 
-  private constructor(buffer: Buffer, entries: ZipEntry[]) {
-    this.buffer = buffer
+  private constructor(source: ZipByteSource, entries: ZipEntry[]) {
+    this.source = source
     this.entries = entries
     this.byName = new Map(entries.map((entry) => [entry.name, entry]))
   }
 
   static open(buffer: Buffer, limits: Partial<ZipLimits> = {}): ZipArchive {
+    return ZipArchive.openSource(new BufferZipSource(buffer), limits)
+  }
+
+  /**
+   * Opens a ZIP on disk using random-access reads. This is what makes >2 GiB
+   * archives work: Node cannot hold the entire file in one Buffer, but the
+   * central directory and each entry can still be read on demand.
+   */
+  static openFile(fs: FsPort, file: string, limits: Partial<ZipLimits> = {}): ZipArchive {
+    const stat = fs.stat(file)
+    if (!stat || !stat.isFile()) {
+      throw new CoreError('ARCHIVE.INVALID', { message: `archive not found: ${file}` })
+    }
+    return ZipArchive.openSource(new FileZipSource(fs, file, stat.size), limits)
+  }
+
+  private static openSource(source: ZipByteSource, limits: Partial<ZipLimits>): ZipArchive {
     const effective: ZipLimits = { ...DEFAULT_ZIP_LIMITS, ...limits }
-    if (buffer.length > effective.maxArchiveSize) {
+    if (source.size > effective.maxArchiveSize) {
       throw new CoreError('ARCHIVE.LIMIT_EXCEEDED', {
         message: `archive larger than ${effective.maxArchiveSize} bytes`,
       })
     }
-    if (buffer.length < 22) {
+    if (source.size < 22) {
       throw new CoreError('ARCHIVE.INVALID', { message: 'file too small to be a zip' })
     }
 
-    const eocdOffset = findEocd(buffer)
-    if (eocdOffset < 0) {
+    // The EOCD sits in the last 22 bytes plus at most 64 KiB of comment.
+    const tailLength = Math.min(source.size, 22 + 0xffff)
+    const tailOffset = source.size - tailLength
+    const tail = source.read(tailOffset, tailLength)
+    const eocdInTail = findEocd(tail)
+    if (eocdInTail < 0) {
       throw new CoreError('ARCHIVE.INVALID', { message: 'zip end-of-central-directory not found' })
     }
 
-    const entriesOnDisk = buffer.readUInt16LE(eocdOffset + 8)
-    const totalEntries = buffer.readUInt16LE(eocdOffset + 10)
-    const centralSize = buffer.readUInt32LE(eocdOffset + 12)
-    const centralOffset = buffer.readUInt32LE(eocdOffset + 16)
+    const entriesOnDisk = tail.readUInt16LE(eocdInTail + 8)
+    const totalEntries = tail.readUInt16LE(eocdInTail + 10)
+    const centralSize = tail.readUInt32LE(eocdInTail + 12)
+    const centralOffset = tail.readUInt32LE(eocdInTail + 16)
 
     if (totalEntries === 0xffff || centralOffset === 0xffffffff || centralSize === 0xffffffff) {
       throw new CoreError('ARCHIVE.INVALID', { message: 'zip64 archives are not supported' })
@@ -206,35 +276,41 @@ export class ZipArchive {
         message: `archive has ${totalEntries} entries (limit ${effective.maxEntries})`,
       })
     }
-    if (centralOffset + centralSize > buffer.length) {
+    if (centralOffset + centralSize > source.size) {
       throw new CoreError('ARCHIVE.INVALID', { message: 'central directory outside file' })
     }
+    if (centralSize > MAX_CENTRAL_DIRECTORY_BYTES) {
+      throw new CoreError('ARCHIVE.LIMIT_EXCEEDED', {
+        message: `central directory larger than ${MAX_CENTRAL_DIRECTORY_BYTES} bytes`,
+      })
+    }
 
+    const central = source.read(centralOffset, centralSize)
     const entries: ZipEntry[] = []
-    let offset = centralOffset
+    let offset = 0
     let totalUncompressed = 0
     const seen = new Set<string>()
 
     for (let index = 0; index < totalEntries; index += 1) {
-      if (offset + 46 > buffer.length || buffer.readUInt32LE(offset) !== CENTRAL_SIGNATURE) {
+      if (offset + 46 > central.length || central.readUInt32LE(offset) !== CENTRAL_SIGNATURE) {
         throw new CoreError('ARCHIVE.INVALID', { message: 'corrupt central directory' })
       }
 
-      const flags = buffer.readUInt16LE(offset + 8)
-      const method = buffer.readUInt16LE(offset + 10)
-      const crc = buffer.readUInt32LE(offset + 16)
-      const compressedSize = buffer.readUInt32LE(offset + 20)
-      const size = buffer.readUInt32LE(offset + 24)
-      const nameLength = buffer.readUInt16LE(offset + 28)
-      const extraLength = buffer.readUInt16LE(offset + 30)
-      const commentLength = buffer.readUInt16LE(offset + 32)
-      const externalAttrs = buffer.readUInt32LE(offset + 38)
-      const localHeaderOffset = buffer.readUInt32LE(offset + 42)
+      const flags = central.readUInt16LE(offset + 8)
+      const method = central.readUInt16LE(offset + 10)
+      const crc = central.readUInt32LE(offset + 16)
+      const compressedSize = central.readUInt32LE(offset + 20)
+      const size = central.readUInt32LE(offset + 24)
+      const nameLength = central.readUInt16LE(offset + 28)
+      const extraLength = central.readUInt16LE(offset + 30)
+      const commentLength = central.readUInt16LE(offset + 32)
+      const externalAttrs = central.readUInt32LE(offset + 38)
+      const localHeaderOffset = central.readUInt32LE(offset + 42)
       const nameStart = offset + 46
-      if (nameStart + nameLength > buffer.length) {
+      if (nameStart + nameLength > central.length) {
         throw new CoreError('ARCHIVE.INVALID', { message: 'corrupt entry name' })
       }
-      const name = buffer.subarray(nameStart, nameStart + nameLength).toString('utf8')
+      const name = central.subarray(nameStart, nameStart + nameLength).toString('utf8')
 
       if (flags & 0x1) {
         throw new CoreError('ARCHIVE.INVALID', { message: `encrypted entry: ${name}` })
@@ -286,7 +362,7 @@ export class ZipArchive {
       offset = nameStart + nameLength + extraLength + commentLength
     }
 
-    return new ZipArchive(buffer, entries)
+    return new ZipArchive(source, entries)
   }
 
   has(name: string): boolean {
@@ -307,19 +383,9 @@ export class ZipArchive {
   }
 
   readEntry(entry: ZipEntry): Buffer {
-    const offset = entry.localHeaderOffset
-    if (offset + 30 > this.buffer.length || this.buffer.readUInt32LE(offset) !== LOCAL_SIGNATURE) {
-      throw new CoreError('ARCHIVE.INVALID', { message: `corrupt local header: ${entry.name}` })
-    }
-    const nameLength = this.buffer.readUInt16LE(offset + 26)
-    const extraLength = this.buffer.readUInt16LE(offset + 28)
-    const dataStart = offset + 30 + nameLength + extraLength
-    const dataEnd = dataStart + entry.compressedSize
-    if (dataEnd > this.buffer.length) {
-      throw new CoreError('ARCHIVE.INVALID', { message: `entry data outside file: ${entry.name}` })
-    }
+    const { start, remaining } = this.entryDataRange(entry)
 
-    const compressed = this.buffer.subarray(dataStart, dataEnd)
+    const compressed = this.source.read(start, remaining)
     let output: Buffer
     if (entry.method === 0) {
       output = Buffer.from(compressed)
@@ -345,6 +411,117 @@ export class ZipArchive {
       throw new CoreError('ARCHIVE.INVALID', { message: `checksum mismatch for ${entry.name}` })
     }
     return output
+  }
+
+  /** True when entries are read lazily from disk instead of one big Buffer. */
+  get isFileBacked(): boolean {
+    return this.source instanceof FileZipSource
+  }
+
+  /**
+   * Streams one entry into `writable` in bounded chunks (1 MiB reads), verifying
+   * size and CRC as it goes. Large override files therefore never sit in memory
+   * twice. The caller is responsible for writing to a temp location that gets
+   * removed when verification fails.
+   */
+  async extractEntryTo(entry: ZipEntry, writable: Writable): Promise<number> {
+    const { start, remaining: compressedSize } = this.entryDataRange(entry)
+    if (!this.isFileBacked) {
+      const data = this.readEntry(entry)
+      await new Promise<void>((resolve, reject) => {
+        const onError = (error: Error) => reject(error)
+        writable.once('error', onError)
+        writable.end(data, () => {
+          writable.off('error', onError)
+          resolve()
+        })
+      })
+      return data.length
+    }
+
+    const source = this.source
+    const CHUNK_SIZE = 1024 * 1024
+    let position = start
+    let remaining = compressedSize
+    const compressedStream = new Readable({
+      read() {
+        if (remaining <= 0) {
+          this.push(null)
+          return
+        }
+        const take = Math.min(CHUNK_SIZE, remaining)
+        try {
+          const chunk = source.read(position, take)
+          position += take
+          remaining -= take
+          this.push(chunk)
+        } catch (error) {
+          this.destroy(error instanceof Error ? error : new Error(String(error)))
+        }
+      },
+    })
+
+    let crc = 0xffffffff
+    let bytes = 0
+    const tally = new Transform({
+      transform(chunk, _encoding, callback) {
+        const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+        bytes += data.length
+        if (bytes > entry.size) {
+          callback(
+            new CoreError('ARCHIVE.INVALID', {
+              message: `size mismatch for ${entry.name}: exceeds ${entry.size}`,
+            }),
+          )
+          return
+        }
+        crc = crc32Update(crc, data)
+        callback(null, data)
+      },
+    })
+
+    try {
+      if (entry.method === 8) {
+        await pipeline(compressedStream, zlib.createInflateRaw(), tally, writable)
+      } else {
+        await pipeline(compressedStream, tally, writable)
+      }
+    } catch (error) {
+      if (error instanceof CoreError) throw error
+      throw new CoreError('ARCHIVE.INVALID', {
+        message: `${entry.method === 8 ? 'inflate' : 'extract'} failed for ${entry.name}`,
+        cause: error,
+      })
+    }
+
+    if (bytes !== entry.size) {
+      throw new CoreError('ARCHIVE.INVALID', {
+        message: `size mismatch for ${entry.name}: ${bytes} != ${entry.size}`,
+      })
+    }
+    if (((crc ^ 0xffffffff) >>> 0) !== entry.crc32) {
+      throw new CoreError('ARCHIVE.INVALID', { message: `checksum mismatch for ${entry.name}` })
+    }
+    return bytes
+  }
+
+  private entryDataRange(entry: ZipEntry): { start: number; remaining: number } {
+    const offset = entry.localHeaderOffset
+    if (offset + 30 > this.source.size) {
+      throw new CoreError('ARCHIVE.INVALID', { message: `corrupt local header: ${entry.name}` })
+    }
+    const header = this.source.read(offset, 30)
+    if (header.readUInt32LE(0) !== LOCAL_SIGNATURE) {
+      throw new CoreError('ARCHIVE.INVALID', { message: `corrupt local header: ${entry.name}` })
+    }
+    const nameLength = header.readUInt16LE(26)
+    const extraLength = header.readUInt16LE(28)
+    const dataStart = offset + 30 + nameLength + extraLength
+    const dataEnd = dataStart + entry.compressedSize
+    if (dataEnd > this.source.size) {
+      throw new CoreError('ARCHIVE.INVALID', { message: `entry data outside file: ${entry.name}` })
+    }
+    return { start: dataStart, remaining: entry.compressedSize }
   }
 }
 
@@ -421,6 +598,9 @@ export function extractZip(
 export function openZipFile(fs: FsPort, file: string, limits?: Partial<ZipLimits>): ZipArchive {
   if (!fs.exists(file)) {
     throw new CoreError('ARCHIVE.INVALID', { message: `archive not found: ${file}` })
+  }
+  if (typeof fs.readRange === 'function') {
+    return ZipArchive.openFile(fs, file, limits)
   }
   return ZipArchive.open(fs.readBytes(file), limits)
 }
