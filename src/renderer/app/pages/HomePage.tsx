@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import type { InstanceSummary } from '@shared/instance'
 import type { LaunchExitReport, LaunchPlan, LaunchState } from '@shared/launch'
 import { useBackend } from '../data/BackendContext'
@@ -62,15 +62,25 @@ function applyInstanceOrder(items: InstanceSummary[], order: string[] | null): I
   return ordered
 }
 
-/** Move `draggedId` after/before `targetId`, depending on the drag direction. */
-function moveInstanceId(order: string[], draggedId: string, targetId: string): string[] {
+/** Move `draggedId` to the requested edge of `targetId`. */
+function moveInstanceId(
+  order: string[],
+  draggedId: string,
+  targetId: string,
+  edge: 'before' | 'after',
+): string[] {
   const from = order.indexOf(draggedId)
   const to = order.indexOf(targetId)
   if (from < 0 || to < 0 || from === to) return order
   const next = order.filter((id) => id !== draggedId)
   const targetIndex = next.indexOf(targetId)
-  next.splice(from < to ? targetIndex + 1 : targetIndex, 0, draggedId)
+  next.splice(edge === 'before' ? targetIndex : targetIndex + 1, 0, draggedId)
+  if (next.every((id, index) => id === order[index])) return order
   return next
+}
+
+function closestInstanceRow(target: EventTarget | null): HTMLElement | null {
+  return target instanceof Element ? target.closest<HTMLElement>('[data-instance-id]') : null
 }
 
 /** Sections of the instance detail page, reachable from the hero overflow menu. */
@@ -877,9 +887,14 @@ export function HomePage() {
   const [expandedList, setExpandedList] = useState(false)
   const [customOrder, setCustomOrder] = useState<string[] | null>(null)
   const [dragId, setDragId] = useState<string | null>(null)
-  const [dropTargetId, setDropTargetId] = useState<string | null>(null)
+  const [dropTarget, setDropTarget] = useState<{ id: string; edge: 'before' | 'after' } | null>(null)
   const [orderBusy, setOrderBusy] = useState(false)
   const [orderError, setOrderError] = useState<UiErrorInfo | null>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
+  // FLIP snapshots: row offsetTop keyed by instance id, taken before the DOM
+  // order changes and consumed by the layout effect right after it commits.
+  const flipBeforeRef = useRef<Map<string, number> | null>(null)
+  const animationsRef = useRef<Animation[]>([])
 
   // Close the per-row menu on any outside click or Escape, same as the hero menu.
   useEffect(() => {
@@ -958,16 +973,57 @@ export function HomePage() {
     setCustomOrder(null)
   }, [instances.data])
 
+  const captureRowPositions = () => {
+    for (const animation of animationsRef.current) animation.cancel()
+    animationsRef.current = []
+    const container = listRef.current
+    if (!container) {
+      flipBeforeRef.current = null
+      return
+    }
+    const offsets = new Map<string, number>()
+    container.querySelectorAll<HTMLElement>('[data-instance-id]').forEach((el) => {
+      const id = el.dataset.instanceId
+      if (id) offsets.set(id, el.offsetTop)
+    })
+    flipBeforeRef.current = offsets
+  }
+
+  useLayoutEffect(() => {
+    const before = flipBeforeRef.current
+    flipBeforeRef.current = null
+    const container = listRef.current
+    if (!before || !container) return
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+    const animations: Animation[] = []
+    container.querySelectorAll<HTMLElement>('[data-instance-id]').forEach((el) => {
+      const id = el.dataset.instanceId
+      const first = id ? before.get(id) : undefined
+      if (first === undefined) return
+      const delta = first - el.offsetTop
+      if (Math.abs(delta) < 0.5) return
+      animations.push(
+        el.animate(
+          [{ transform: `translateY(${delta}px)` }, { transform: 'translateY(0)' }],
+          { duration: 200, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+        ),
+      )
+    })
+    animationsRef.current = animations
+  }, [customOrder])
+
   const persistOrder = async (nextItems: InstanceSummary[]) => {
     if (orderBusy) return
     const previous = customOrder
     const nextIds = nextItems.map((item) => item.id)
     setOrderError(null)
+    captureRowPositions()
     setCustomOrder(nextIds)
     setOrderBusy(true)
     try {
       await backend.instances.reorder(nextIds)
     } catch (cause) {
+      captureRowPositions()
       setCustomOrder(previous)
       setOrderError(describeError(cause))
     } finally {
@@ -975,10 +1031,10 @@ export function HomePage() {
     }
   }
 
-  const reorderTo = (sourceId: string, targetId: string) => {
+  const reorderTo = (sourceId: string, targetId: string, edge: 'before' | 'after') => {
     if (sourceId === targetId || orderBusy) return
     const ids = listedInstances.map((item) => item.id)
-    const nextIds = moveInstanceId(ids, sourceId, targetId)
+    const nextIds = moveInstanceId(ids, sourceId, targetId, edge)
     if (nextIds === ids) return
     const byId = new Map(listedInstances.map((item) => [item.id, item]))
     void persistOrder(nextIds.map((id) => byId.get(id)!).filter(Boolean))
@@ -994,6 +1050,45 @@ export function HomePage() {
     ;[nextIds[index], nextIds[target]] = [nextIds[target], nextIds[index]]
     const byId = new Map(listedInstances.map((item) => [item.id, item]))
     void persistOrder(nextIds.map((itemId) => byId.get(itemId)!).filter(Boolean))
+  }
+
+  const handleListDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!dragId || orderBusy) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'move'
+    const row = closestInstanceRow(event.target)
+    if (!row) return
+    const targetId = row.dataset.instanceId
+    if (!targetId || targetId === dragId) {
+      if (dropTarget) setDropTarget(null)
+      return
+    }
+    const rect = row.getBoundingClientRect()
+    const edge: 'before' | 'after' = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+    if (!dropTarget || dropTarget.id !== targetId || dropTarget.edge !== edge) {
+      setDropTarget({ id: targetId, edge })
+    }
+  }
+
+  const handleListDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+    if (dropTarget) setDropTarget(null)
+  }
+
+  const handleListDrop = (event: DragEvent<HTMLDivElement>) => {
+    if (!dragId || orderBusy) return
+    event.preventDefault()
+    const row = closestInstanceRow(event.target)
+    const targetId = row?.dataset.instanceId ?? dropTarget?.id ?? null
+    let edge: 'before' | 'after' = dropTarget?.edge ?? 'after'
+    if (row) {
+      const rect = row.getBoundingClientRect()
+      edge = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+    }
+    setDropTarget(null)
+    setDragId(null)
+    if (!targetId || targetId === dragId) return
+    reorderTo(dragId, targetId, edge)
   }
 
   // Collapsed by default: keep a few rows visible and put the rest behind a
@@ -1098,7 +1193,13 @@ export function HomePage() {
           ) : null}
           {instances.status === 'ready' && instances.data ? (
             listedInstances.length > 0 ? (
-              <div className="instance-list">
+              <div
+                className="instance-list"
+                ref={listRef}
+                onDragOver={handleListDragOver}
+                onDragLeave={handleListDragLeave}
+                onDrop={handleListDrop}
+              >
                 {shownInstances.map((instance) => {
                   const fullIndex = listedInstances.findIndex((item) => item.id === instance.id)
                   const canMoveUp = fullIndex > 0
@@ -1107,29 +1208,15 @@ export function HomePage() {
                     'instance-row',
                     selected?.id === instance.id ? 'is-current' : '',
                     dragId === instance.id ? 'is-dragging' : '',
-                    dropTargetId === instance.id && dragId !== instance.id ? 'is-drop-target' : '',
+                    dropTarget?.id === instance.id && dragId !== instance.id
+                      ? `is-drop-${dropTarget.edge}`
+                      : '',
                   ].filter(Boolean).join(' ')
                   return (
                   <div
                     className={rowClass}
                     key={instance.id}
-                    onDragOver={(event) => {
-                      if (!dragId || dragId === instance.id || orderBusy) return
-                      event.preventDefault()
-                      event.dataTransfer.dropEffect = 'move'
-                      if (dropTargetId !== instance.id) setDropTargetId(instance.id)
-                    }}
-                    onDragLeave={(event) => {
-                      if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
-                      if (dropTargetId === instance.id) setDropTargetId(null)
-                    }}
-                    onDrop={(event) => {
-                      event.preventDefault()
-                      const sourceId = dragId ?? event.dataTransfer.getData('text/plain')
-                      setDragId(null)
-                      setDropTargetId(null)
-                      if (sourceId) reorderTo(sourceId, instance.id)
-                    }}
+                    data-instance-id={instance.id}
                   >
                     <span
                       className="instance-row__handle"
@@ -1140,13 +1227,22 @@ export function HomePage() {
                       onDragStart={(event) => {
                         setRowMenuId(null)
                         setDragId(instance.id)
+                        setDropTarget(null)
+                        const row = event.currentTarget.closest<HTMLElement>('.instance-row')
+                        if (row) {
+                          row.classList.add('is-dragging')
+                          if (typeof event.dataTransfer.setDragImage === 'function') {
+                            event.dataTransfer.setDragImage(row, 18, Math.min(24, row.offsetHeight / 2))
+                          }
+                        }
                         event.dataTransfer.effectAllowed = 'move'
                         event.dataTransfer.setData('text/plain', instance.id)
                         event.stopPropagation()
                       }}
-                      onDragEnd={() => {
+                      onDragEnd={(event) => {
+                        event.currentTarget.closest('.instance-row')?.classList.remove('is-dragging')
                         setDragId(null)
-                        setDropTargetId(null)
+                        setDropTarget(null)
                       }}
                     >
                       <Icon name="grip" className="ico ico--sm" />

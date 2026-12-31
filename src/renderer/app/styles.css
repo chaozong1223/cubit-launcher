@@ -1553,6 +1553,7 @@
   background: var(--surface);
 }
 .instance-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1563,6 +1564,8 @@
   background: transparent;
   color: inherit;
   text-align: left;
+  transition: background-color 180ms ease, color 180ms ease, opacity 140ms ease,
+    box-shadow 160ms ease, transform 140ms var(--ease-out);
 }
 .instance-row__pick {
   display: flex;
@@ -1581,8 +1584,29 @@
 }
 .instance-row:hover { background: var(--surface-2); }
 .instance-row.is-current { background: var(--accent-subtle); }
-.instance-row.is-dragging { opacity: 0.45; }
-.instance-row.is-drop-target { background: var(--surface-2); box-shadow: inset 0 0 0 1.5px var(--accent); }
+.instance-row.is-dragging {
+  z-index: 2;
+  opacity: 0.55;
+  background: var(--surface-2);
+  transform: scale(1.012);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.18);
+  will-change: transform;
+}
+.instance-row.is-drop-before::before,
+.instance-row.is-drop-after::after {
+  content: '';
+  position: absolute;
+  left: 30px;
+  right: 8px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+  pointer-events: none;
+  z-index: 3;
+}
+.instance-row.is-drop-before::before { top: -2px; }
+.instance-row.is-drop-after::after { bottom: -2px; }
 .instance-row__handle {
   display: grid;
   place-items: center;
@@ -1592,9 +1616,12 @@
   border-radius: 6px;
   color: var(--text-3);
   cursor: grab;
+  user-select: none;
+  touch-action: none;
 }
 .instance-row__handle:hover { background: var(--surface-3); color: var(--text-2); }
 .instance-row__handle:active { cursor: grabbing; }
+.instance-row.is-dragging .instance-row__handle { cursor: grabbing; }
 .instance-row__handle .ico { width: 16px; height: 16px; }
 .instance-row__icon {
   display: grid;
@@ -1635,6 +1662,10 @@
   color: var(--text-3);
 }
 .instance-row__stat { white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) {
+  .instance-row { transition: none; }
+  .instance-row.is-dragging { transform: none; transition: none; }
+}
 /* "Show more" row at the bottom of a collapsed instance list. */
 .instance-list__more {
   display: flex;
