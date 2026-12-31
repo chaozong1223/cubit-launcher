@@ -234,6 +234,7 @@ const ERROR_COPY: Record<string, string> = {
   'FS.NO_SPACE': '磁盘空间不足',
   'INSTANCE.RUNNING': '实例正在运行，不能删除',
   'INSTANCE.DELETE_FAILED': '删除实例失败',
+  'INSTANCE.ORDER_FAILED': '调整实例顺序失败',
   'INSTANCE.RESTORE_FAILED': '恢复实例失败',
   'INSTANCE.REMOVE_DENIED': '该路径不允许删除',
   'INSTANCE.DIRECTORY_UNAVAILABLE': '目录不存在、不是文件夹或无法读取',
@@ -393,6 +394,7 @@ async function invoke<T>(
 
 const CH = {
   instanceList: channelOf('instance', 'list'),
+  instanceReorder: channelOf('instance', 'reorder'),
   instanceGet: channelOf('instance', 'get'),
   instanceUpdate: channelOf('instance', 'update'),
   instanceRemove: channelOf('instance', 'remove'),
@@ -679,6 +681,7 @@ export interface Backend {
   }
   instances: {
     list(): Promise<InstanceSummary[]>
+    reorder(ids: string[]): Promise<InstanceSummary[]>
     get(id: string): Promise<InstanceSummary>
     update(id: string, patch: InstancePatch): Promise<InstanceSummary>
     removeInstance(id: string): Promise<RemoveInstanceResult>
@@ -994,6 +997,7 @@ export const ipcBackend: Backend = {
   },
   instances: {
     list: () => invoke<InstanceSummary[]>('实例列表', CH.instanceList),
+    reorder: (ids) => invoke<InstanceSummary[]>('调整实例顺序', CH.instanceReorder, { ids }),
     get: (id) => invoke<InstanceSummary>('实例详情', CH.instanceGet, { id }),
     update: (id, patch) => invoke<InstanceSummary>('更新实例', CH.instanceUpdate, { id, patch }),
     removeInstance: (id) => invoke<RemoveInstanceResult>('删除实例到回收站', CH.instanceRemove, { id }),

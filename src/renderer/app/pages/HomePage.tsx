@@ -43,6 +43,36 @@ function loaderTag(instance: InstanceSummary) {
   }
 }
 
+function applyInstanceOrder(items: InstanceSummary[], order: string[] | null): InstanceSummary[] {
+  if (!order || order.length === 0) return items
+  const byId = new Map(items.map((item) => [item.id, item]))
+  const ordered: InstanceSummary[] = []
+  const seen = new Set<string>()
+  for (const id of order) {
+    const item = byId.get(id)
+    if (!item || seen.has(id)) continue
+    seen.add(id)
+    ordered.push(item)
+  }
+  for (const item of items) {
+    if (seen.has(item.id)) continue
+    seen.add(item.id)
+    ordered.push(item)
+  }
+  return ordered
+}
+
+/** Move `draggedId` after/before `targetId`, depending on the drag direction. */
+function moveInstanceId(order: string[], draggedId: string, targetId: string): string[] {
+  const from = order.indexOf(draggedId)
+  const to = order.indexOf(targetId)
+  if (from < 0 || to < 0 || from === to) return order
+  const next = order.filter((id) => id !== draggedId)
+  const targetIndex = next.indexOf(targetId)
+  next.splice(from < to ? targetIndex + 1 : targetIndex, 0, draggedId)
+  return next
+}
+
 /** Sections of the instance detail page, reachable from the hero overflow menu. */
 const DETAIL_LINKS: ReadonlyArray<{ section: string; label: string; icon: Parameters<typeof Icon>[0]['name'] }> = [
   { section: 'overview', label: '概览', icon: 'info' },
@@ -845,6 +875,11 @@ export function HomePage() {
   const [dirPanelOpen, setDirPanelOpen] = useState(false)
   const [rowMenuId, setRowMenuId] = useState<string | null>(null)
   const [expandedList, setExpandedList] = useState(false)
+  const [customOrder, setCustomOrder] = useState<string[] | null>(null)
+  const [dragId, setDragId] = useState<string | null>(null)
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null)
+  const [orderBusy, setOrderBusy] = useState(false)
+  const [orderError, setOrderError] = useState<UiErrorInfo | null>(null)
 
   // Close the per-row menu on any outside click or Escape, same as the hero menu.
   useEffect(() => {
@@ -913,7 +948,54 @@ export function HomePage() {
   }
 
   // Every instance is listed; long lists collapse behind a "show more" row.
-  const listedInstances = instances.data ?? []
+  const listedInstances = useMemo(
+    () => applyInstanceOrder(instances.data ?? [], customOrder),
+    [instances.data, customOrder],
+  )
+  // A fresh list from the backend already carries the saved order; drop the
+  // optimistic override when the underlying data changes (import/delete/root).
+  useEffect(() => {
+    setCustomOrder(null)
+  }, [instances.data])
+
+  const persistOrder = async (nextItems: InstanceSummary[]) => {
+    if (orderBusy) return
+    const previous = customOrder
+    const nextIds = nextItems.map((item) => item.id)
+    setOrderError(null)
+    setCustomOrder(nextIds)
+    setOrderBusy(true)
+    try {
+      await backend.instances.reorder(nextIds)
+    } catch (cause) {
+      setCustomOrder(previous)
+      setOrderError(describeError(cause))
+    } finally {
+      setOrderBusy(false)
+    }
+  }
+
+  const reorderTo = (sourceId: string, targetId: string) => {
+    if (sourceId === targetId || orderBusy) return
+    const ids = listedInstances.map((item) => item.id)
+    const nextIds = moveInstanceId(ids, sourceId, targetId)
+    if (nextIds === ids) return
+    const byId = new Map(listedInstances.map((item) => [item.id, item]))
+    void persistOrder(nextIds.map((id) => byId.get(id)!).filter(Boolean))
+  }
+
+  const moveInstance = (id: string, direction: -1 | 1) => {
+    if (orderBusy) return
+    const ids = listedInstances.map((item) => item.id)
+    const index = ids.indexOf(id)
+    const target = index + direction
+    if (index < 0 || target < 0 || target >= ids.length) return
+    const nextIds = [...ids]
+    ;[nextIds[index], nextIds[target]] = [nextIds[target], nextIds[index]]
+    const byId = new Map(listedInstances.map((item) => [item.id, item]))
+    void persistOrder(nextIds.map((itemId) => byId.get(itemId)!).filter(Boolean))
+  }
+
   // Collapsed by default: keep a few rows visible and put the rest behind a
   // toggle, so a long list does not push the rest of the page away.
   const INSTANCE_PREVIEW = 6
@@ -1005,14 +1087,70 @@ export function HomePage() {
               </div>
             )}
           />
+          {orderError ? (
+            <Banner
+              tone="danger"
+              title="调整顺序失败"
+              actions={<Button size="xs" variant="secondary" onClick={() => setOrderError(null)}>关闭</Button>}
+            >
+              {orderError.detail}
+            </Banner>
+          ) : null}
           {instances.status === 'ready' && instances.data ? (
             listedInstances.length > 0 ? (
               <div className="instance-list">
-                {shownInstances.map((instance) => (
+                {shownInstances.map((instance) => {
+                  const fullIndex = listedInstances.findIndex((item) => item.id === instance.id)
+                  const canMoveUp = fullIndex > 0
+                  const canMoveDown = fullIndex >= 0 && fullIndex < listedInstances.length - 1
+                  const rowClass = [
+                    'instance-row',
+                    selected?.id === instance.id ? 'is-current' : '',
+                    dragId === instance.id ? 'is-dragging' : '',
+                    dropTargetId === instance.id && dragId !== instance.id ? 'is-drop-target' : '',
+                  ].filter(Boolean).join(' ')
+                  return (
                   <div
-                    className={selected?.id === instance.id ? 'instance-row is-current' : 'instance-row'}
+                    className={rowClass}
                     key={instance.id}
+                    onDragOver={(event) => {
+                      if (!dragId || dragId === instance.id || orderBusy) return
+                      event.preventDefault()
+                      event.dataTransfer.dropEffect = 'move'
+                      if (dropTargetId !== instance.id) setDropTargetId(instance.id)
+                    }}
+                    onDragLeave={(event) => {
+                      if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+                      if (dropTargetId === instance.id) setDropTargetId(null)
+                    }}
+                    onDrop={(event) => {
+                      event.preventDefault()
+                      const sourceId = dragId ?? event.dataTransfer.getData('text/plain')
+                      setDragId(null)
+                      setDropTargetId(null)
+                      if (sourceId) reorderTo(sourceId, instance.id)
+                    }}
                   >
+                    <span
+                      className="instance-row__handle"
+                      role="img"
+                      aria-label={`拖动调整「${instance.name}」的顺序`}
+                      title="拖动调整顺序（也可以在右侧「…」菜单里上移/下移）"
+                      draggable={!orderBusy}
+                      onDragStart={(event) => {
+                        setRowMenuId(null)
+                        setDragId(instance.id)
+                        event.dataTransfer.effectAllowed = 'move'
+                        event.dataTransfer.setData('text/plain', instance.id)
+                        event.stopPropagation()
+                      }}
+                      onDragEnd={() => {
+                        setDragId(null)
+                        setDropTargetId(null)
+                      }}
+                    >
+                      <Icon name="grip" className="ico ico--sm" />
+                    </span>
                     <button
                       type="button"
                       className="instance-row__pick"
@@ -1046,6 +1184,33 @@ export function HomePage() {
                       />
                       {rowMenuId === instance.id ? (
                         <div className="hero-more__menu" role="menu">
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="hero-more__item"
+                            disabled={orderBusy || !canMoveUp}
+                            onClick={() => {
+                              setRowMenuId(null)
+                              moveInstance(instance.id, -1)
+                            }}
+                          >
+                            <Icon name="chevron-up" className="ico ico--sm" />
+                            <span>上移</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="hero-more__item"
+                            disabled={orderBusy || !canMoveDown}
+                            onClick={() => {
+                              setRowMenuId(null)
+                              moveInstance(instance.id, 1)
+                            }}
+                          >
+                            <Icon name="chevron-down" className="ico ico--sm" />
+                            <span>下移</span>
+                          </button>
+                          <div className="hero-more__sep" aria-hidden="true" />
                           {DETAIL_LINKS.map((entry) => (
                             <button
                               key={entry.section}
@@ -1091,7 +1256,8 @@ export function HomePage() {
                       删除
                     </Button>
                   </div>
-                ))}
+                  )
+                })}
                 {listedInstances.length > INSTANCE_PREVIEW ? (
                   <button
                     type="button"

@@ -3,6 +3,7 @@ import type { InstanceModuleService } from './service'
 export function makeHandlers(service: InstanceModuleService) {
   return {
     list: async () => service.list(),
+    reorder: async (input: { ids: string[] }) => service.reorder(input.ids),
     get: async (input: { id: string }) => service.get(input.id),
     remove: async (input: { id: string }) => service.removeInstance(input.id),
     removeInstance: async (input: { instanceId: string }) =>

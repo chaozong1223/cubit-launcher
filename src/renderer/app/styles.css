@@ -1475,6 +1475,8 @@
   text-align: left;
 }
 .hero-more__item:hover { background: var(--surface-2); color: var(--text); }
+.hero-more__item:disabled { opacity: 0.45; cursor: default; }
+.hero-more__item:disabled:hover { background: transparent; color: var(--text-2); }
 .hero-more__item .ico { color: var(--text-3); }
 .hero-more__sep {
   height: 1px;
@@ -1579,6 +1581,21 @@
 }
 .instance-row:hover { background: var(--surface-2); }
 .instance-row.is-current { background: var(--accent-subtle); }
+.instance-row.is-dragging { opacity: 0.45; }
+.instance-row.is-drop-target { background: var(--surface-2); box-shadow: inset 0 0 0 1.5px var(--accent); }
+.instance-row__handle {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 34px;
+  border-radius: 6px;
+  color: var(--text-3);
+  cursor: grab;
+}
+.instance-row__handle:hover { background: var(--surface-3); color: var(--text-2); }
+.instance-row__handle:active { cursor: grabbing; }
+.instance-row__handle .ico { width: 16px; height: 16px; }
 .instance-row__icon {
   display: grid;
   place-items: center;
@@ -2297,5 +2314,3 @@
 .import-pack__progress-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; color: var(--text-3); font-size: 10px; }
 .import-pack__progress .btn { align-self: flex-start; }
 .global-drop-task__actions { display: flex; align-items: center; gap: 6px; margin-top: 7px; }
-
-

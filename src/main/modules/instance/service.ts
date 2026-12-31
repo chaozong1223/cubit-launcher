@@ -178,13 +178,90 @@ export class InstanceModuleService {
     // it must never throw just because the user has not picked a directory.
     if (!this.roots.mcRoot) return []
     try {
-      return scanInstances(this.fs, this.roots.mcRoot).map(toSummary)
+      return this.applySavedOrder(scanInstances(this.fs, this.roots.mcRoot).map(toSummary))
     } catch (error) {
       this.log.warn('instance list scan failed', {
         message: error instanceof Error ? error.message : String(error),
       })
       return []
     }
+  }
+
+  /**
+   * Persist a manual display order for the current Minecraft root. Unknown or
+   * duplicate ids are ignored; current instances omitted from `ids` keep their
+   * default relative order after the listed ones.
+   */
+  async reorder(ids: string[]): Promise<InstanceSummary[]> {
+    if (!this.roots.mcRoot) return []
+    const current = scanInstances(this.fs, this.roots.mcRoot).map(toSummary)
+    const byId = new Map(current.map((item) => [item.id, item]))
+    const orderedIds: string[] = []
+    const seen = new Set<string>()
+    for (const id of ids) {
+      if (typeof id !== 'string' || seen.has(id) || !byId.has(id)) continue
+      seen.add(id)
+      orderedIds.push(id)
+    }
+    for (const item of current) {
+      if (seen.has(item.id)) continue
+      seen.add(item.id)
+      orderedIds.push(item.id)
+    }
+    this.saveOrder(orderedIds)
+    this.log.info('instance order updated', { count: orderedIds.length })
+    return orderedIds.map((id) => byId.get(id)!).filter(Boolean)
+  }
+
+  private orderFilePath(): string {
+    return path.join(this.roots.dataRoot, 'modules', 'instance', 'order.json')
+  }
+
+  private readSavedOrder(): string[] {
+    try {
+      const parsed = JSON.parse(fsSync.readFileSync(this.orderFilePath(), 'utf8')) as {
+        root?: unknown
+        ids?: unknown
+      }
+      if (parsed.root !== this.roots.mcRoot || !Array.isArray(parsed.ids)) return []
+      return parsed.ids.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    } catch {
+      return []
+    }
+  }
+
+  private saveOrder(ids: string[]): void {
+    const file = this.orderFilePath()
+    try {
+      fsSync.mkdirSync(path.dirname(file), { recursive: true })
+      fsSync.writeFileSync(file, JSON.stringify({ root: this.roots.mcRoot, ids }, null, 2), 'utf8')
+    } catch (error) {
+      throw new AppError(
+        'INSTANCE.ORDER_FAILED',
+        `保存实例顺序失败：${error instanceof Error ? error.message : String(error)}`,
+        { retryable: true },
+      )
+    }
+  }
+
+  private applySavedOrder(instances: InstanceSummary[]): InstanceSummary[] {
+    const saved = this.readSavedOrder()
+    if (saved.length === 0) return instances
+    const byId = new Map(instances.map((item) => [item.id, item]))
+    const ordered: InstanceSummary[] = []
+    const seen = new Set<string>()
+    for (const id of saved) {
+      const item = byId.get(id)
+      if (!item || seen.has(id)) continue
+      seen.add(id)
+      ordered.push(item)
+    }
+    for (const item of instances) {
+      if (seen.has(item.id)) continue
+      seen.add(item.id)
+      ordered.push(item)
+    }
+    return ordered
   }
 
   get(id: string): InstanceSummary {

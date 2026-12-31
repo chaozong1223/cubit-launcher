@@ -13,7 +13,9 @@ export type IconName =
   | 'pause'
   | 'folder'
   | 'more'
+  | 'grip'
   | 'search'
+  | 'chevron-up'
   | 'chevron-down'
   | 'chevron-right'
   | 'chevron-left'
@@ -61,7 +63,9 @@ const ICONS: Record<IconName, ReactNode> = {
   pause: <path d="M8.5 5.5v13M15.5 5.5v13" strokeWidth="2.6" />,
   folder: <path d="M3.2 6.8a1.8 1.8 0 0 1 1.8-1.8h4l2 2.2h7a1.8 1.8 0 0 1 1.8 1.8v9.2a1.8 1.8 0 0 1-1.8 1.8H5a1.8 1.8 0 0 1-1.8-1.8V6.8Z" />,
   more: <><circle cx="5.5" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="18.5" cy="12" r="1.2" fill="currentColor" stroke="none" /></>,
+  grip: <><circle cx="9" cy="7" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="7" r="1.2" fill="currentColor" stroke="none" /><circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="9" cy="17" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="17" r="1.2" fill="currentColor" stroke="none" /></>,
   search: <><circle cx="10.8" cy="10.8" r="6.4" /><path d="m15.6 15.6 4.2 4.2" /></>,
+  'chevron-up': <path d="m6.5 14.5 5.5-5.5 5.5 5.5" />,
   'chevron-down': <path d="m6.5 9.5 5.5 5.5 5.5-5.5" />,
   'chevron-right': <path d="m9.5 6.5 5.5 5.5-5.5 5.5" />,
   'chevron-left': <path d="m14.5 6.5-5.5 5.5 5.5 5.5" />,

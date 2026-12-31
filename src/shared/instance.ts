@@ -298,6 +298,11 @@ export const contract = defineContract({
   id: 'instance',
   methods: {
     list: { input: z.void(), output: z.array(InstanceSummarySchema) },
+    /** Persist the manual display order for the current Minecraft root. */
+    reorder: {
+      input: z.object({ ids: z.array(z.string().min(1)).max(2000) }),
+      output: z.array(InstanceSummarySchema),
+    },
     get: { input: z.object({ id: z.string() }), output: InstanceSummarySchema },
     remove: {
       input: z.object({ id: z.string().min(1) }),
@@ -442,6 +447,7 @@ export const instanceContract = contract
 
 export interface InstanceService {
   list(): Promise<InstanceSummary[]>
+  reorder(ids: string[]): Promise<InstanceSummary[]>
   get(id: string): InstanceSummary
   removeInstance(id: string): RemoveInstanceResult
   restoreInstance(trashId: string): TrashItem
