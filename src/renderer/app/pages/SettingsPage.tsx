@@ -301,7 +301,7 @@ export function SettingsPage() {
                             id="custom-download-dir"
                             value={customDir}
                             onChange={(event) => setCustomDir(event.target.value)}
-                            placeholder="D:\\下载"
+                            placeholder={'D:\\下载'}
                           />
                           <Button
                             variant="secondary"
