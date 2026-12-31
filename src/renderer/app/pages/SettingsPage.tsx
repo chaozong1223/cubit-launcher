@@ -289,7 +289,7 @@ export function SettingsPage() {
                   <div className="setting-group setting-group--stack">
                     <div className="setting-group__text">
                       <div className="setting-group__title">下载自定义文件</div>
-                      <div className="setting-group__desc">任意 https 链接直接流式写入指定目录；只接受 https，写入时使用 .part 再改名。</div>
+                      <div className="setting-group__desc">任意 http/https 链接直接流式写入指定目录；http 未加密，请只下载可信来源；写入时使用 .part 再改名。</div>
                     </div>
                     <div className="custom-download">
                       <Field label="下载地址">

@@ -165,18 +165,28 @@ export class DownloadService {
   private readonly freeSpace: (dir: string) => Promise<number | null>
 
   /**
-   * Fetch an arbitrary HTTPS file into a user-chosen directory ("download custom
-   * file"). HTTPS only, streamed to disk through a .part file, no in-memory copy.
+   * Fetch an arbitrary http(s) file into a user-chosen directory ("download
+   * custom file"). Streamed to disk through a .part file, no in-memory copy.
+   * Plain http is allowed for user-supplied links; callers should only use
+   * trustworthy sources.
    */
   async downloadCustomFile(input: { url: string; saveDir: string; fileName?: string }) {
+    const raw = input.url.trim()
+    const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw) ? raw : `https://${raw}`
     let parsed: URL
     try {
-      parsed = new URL(input.url)
+      parsed = new URL(candidate)
     } catch {
-      throw new DownloadError('DOWNLOAD.INSECURE_URL', { message: `下载地址无效：${input.url}` })
+      throw new DownloadError('DOWNLOAD.INSECURE_URL', {
+        message: `下载地址无效：${input.url}`,
+        userMessage: '下载地址格式无效，请填写完整链接（例如 https://example.com/file.zip）',
+      })
     }
-    if (parsed.protocol !== 'https:') {
-      throw new DownloadError('DOWNLOAD.INSECURE_URL', { message: '只支持 https 下载地址' })
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new DownloadError('DOWNLOAD.INSECURE_URL', {
+        message: `不支持的下载协议：${parsed.protocol}`,
+        userMessage: '只支持 http/https 链接，已拒绝',
+      })
     }
     const saveDir = path.resolve(input.saveDir)
     await fs.promises.mkdir(saveDir, { recursive: true })

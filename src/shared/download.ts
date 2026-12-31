@@ -260,12 +260,14 @@ export const contract = defineContract({
   id: 'download',
   methods: {
     /**
-     * Fetch an arbitrary HTTPS file into a chosen directory. Powers the
-     * "download custom file" tool; refuses non-HTTPS and private hosts.
+     * Fetch an arbitrary http(s) file into a chosen directory. Powers the
+     * "download custom file" tool; other URL schemes are refused.
      */
     downloadCustomFile: {
       input: z.object({
-        url: z.string().url(),
+        // The service trims the input and adds `https://` when the scheme is
+        // omitted, so links copied without a protocol still work.
+        url: z.string().min(1).max(4096),
         saveDir: z.string().min(1),
         fileName: z.string().min(1).max(200).optional(),
       }),
