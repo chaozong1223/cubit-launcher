@@ -454,6 +454,7 @@ export async function downloadMrpackFiles(
         {
           ...(options.signal ? { signal: options.signal } : {}),
           ...(options.onBytes ? { onBytes: options.onBytes } : {}),
+          ...(file.fileSize !== undefined ? { sizeHint: file.fileSize } : {}),
         },
       )
     } catch (error) {
@@ -507,6 +508,8 @@ export interface CurseForgeFile {
   fileName: string
   downloadUrl: string
   hashes?: FileHashes
+  /** Optional length from the CurseForge API (enables ranged downloads). */
+  fileSize?: number
 }
 
 export type CurseForgeResolver = (
@@ -600,6 +603,7 @@ export function createCurseForgeResolver(
       fileName: file.fileName,
       downloadUrl: file.downloadUrl,
       ...(file.hashes.sha1 ? { hashes: { sha1: file.hashes.sha1 } } : {}),
+      ...(file.fileLength !== null && file.fileLength > 0 ? { fileSize: file.fileLength } : {}),
     }
   }
 }
@@ -620,7 +624,7 @@ export async function downloadCurseForgeFiles(
     throwIfCancelled(options.signal)
     const label = `${file.projectID}/${file.fileID}`
     try {
-      const info =
+      const info: CurseForgeFile =
         file.fileName && file.downloadUrl
           ? {
               fileName: file.fileName,
@@ -640,6 +644,7 @@ export async function downloadCurseForgeFiles(
       const result = await downloadVerified(downloader, [info.downloadUrl], info.hashes ?? {}, undefined, {
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.onBytes ? { onBytes: options.onBytes } : {}),
+        ...(info.fileSize !== undefined ? { sizeHint: info.fileSize } : {}),
       })
       throwIfCancelled(options.signal)
       const wrote = await writeIfNeeded(fs, target, result.data, info.hashes ?? {}, options)

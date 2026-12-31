@@ -10,10 +10,22 @@ export interface FileDownloadOptions {
   signal?: AbortSignal
   /** Called with each received chunk so the job can report byte progress. */
   onBytes?: (delta: number) => void
+  /**
+   * Caller-known file size (mrpack `fileSize` / CurseForge `fileLength`). It is
+   * only used to decide whether a ranged parallel download is worthwhile; the
+   * real length is always re-read from the server response.
+   */
+  sizeHint?: number
 }
 
 export interface FileDownloader {
   download(url: string, maxBytes?: number, options?: FileDownloadOptions): Promise<Buffer>
+  /**
+   * Optional large-file path: fetches one file as several parallel HTTPS Range
+   * requests. Must fall back to a single connection when the server ignores
+   * ranges or the actual file turns out to be small.
+   */
+  downloadChunked?(url: string, maxBytes?: number, options?: FileDownloadOptions): Promise<Buffer>
 }
 
 export interface FileHashes {
@@ -36,6 +48,407 @@ function abortError(): JobCancelledError {
  */
 const DOWNLOAD_CONNECT_TIMEOUT_MS = 30_000
 const DOWNLOAD_TOTAL_TIMEOUT_MS = 5 * 60_000
+
+/** Pack files at least this big are fetched as parallel byte ranges. */
+export const PACK_CHUNK_THRESHOLD_BYTES = 4 * 1024 * 1024
+/** Smallest range worth a separate connection (handshake cost). */
+const PACK_MIN_CHUNK_BYTES = 2 * 1024 * 1024
+const PACK_MAX_CHUNKS = 6
+
+export interface PackChunkRange {
+  start: number
+  end: number
+}
+
+/**
+ * Same chunk policy as the version installer: only large files are split,
+ * every piece is at least 2 MiB, and one file never uses more than 6 sockets.
+ */
+export function planPackChunkRanges(size: number): PackChunkRange[] {
+  if (size <= 0) return []
+  if (size < PACK_CHUNK_THRESHOLD_BYTES) return [{ start: 0, end: size - 1 }]
+  const count = Math.max(1, Math.min(PACK_MAX_CHUNKS, Math.floor(size / PACK_MIN_CHUNK_BYTES)))
+  const base = Math.floor(size / count)
+  const ranges: PackChunkRange[] = []
+  let start = 0
+  for (let index = 0; index < count; index += 1) {
+    const end = index === count - 1 ? size - 1 : start + base - 1
+    ranges.push({ start, end })
+    start = end + 1
+  }
+  return ranges
+}
+
+function parseContentRange(
+  value: string | string[] | undefined,
+): { start: number; end: number; total: number | null } | null {
+  const raw = Array.isArray(value) ? value[0] : value
+  if (!raw) return null
+  const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(raw.trim())
+  if (!match) return null
+  return {
+    start: Number(match[1]),
+    end: Number(match[2]),
+    total: match[3] === '*' ? null : Number(match[3]),
+  }
+}
+
+/** Internal signal: the server answered a Range request with the full body. */
+class RangeUnsupportedError extends Error {}
+
+/**
+ * Caps simultaneous Range/probe requests so chunking several large files at
+ * once (4 file workers × up to 6 chunks) cannot flood the CDN. 8 matches the
+ * per-host limit of the regular download module.
+ */
+const MAX_ACTIVE_RANGE_REQUESTS = 8
+
+class RequestLimiter {
+  private active = 0
+  private readonly queue: Array<{ resolve: () => void; cleanup: () => void }> = []
+
+  constructor(private readonly limit: number) {}
+
+  acquire(signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) return Promise.reject(abortError())
+    if (this.active < this.limit) {
+      this.active += 1
+      return Promise.resolve(this.makeRelease())
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = (): void => {
+        const index = this.queue.indexOf(waiter)
+        if (index >= 0) this.queue.splice(index, 1)
+        waiter.cleanup()
+        reject(abortError())
+      }
+      const waiter = {
+        resolve: () => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve(this.makeRelease())
+        },
+        cleanup: () => {
+          signal?.removeEventListener('abort', onAbort)
+        },
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      this.queue.push(waiter)
+    })
+  }
+
+  private makeRelease(): () => void {
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.active -= 1
+      while (this.active < this.limit && this.queue.length > 0) {
+        const next = this.queue.shift()
+        if (!next) break
+        next.cleanup()
+        this.active += 1
+        next.resolve()
+      }
+    }
+  }
+}
+
+const rangeRequestLimiter = new RequestLimiter(MAX_ACTIVE_RANGE_REQUESTS)
+
+/**
+ * Asks for the first byte with a Range request and reads the real file size
+ * from Content-Range. Returns null when the server ignores ranges (a 200 reply,
+ * or an unusable 206) so the caller can fall back to one normal GET.
+ */
+async function httpsProbeTotal(
+  url: string,
+  options: FileDownloadOptions,
+  redirects = 0,
+): Promise<number | null> {
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    throw new AppError('MODS.PACK_DOWNLOAD_FAILED', `下载地址无效: ${url}`)
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new AppError('MODS.PACK_DOWNLOAD_FAILED', `拒绝非 HTTPS 下载地址: ${url}`, {
+      details: { url },
+    })
+  }
+  if (options.signal?.aborted) throw abortError()
+  const release = await rangeRequestLimiter.acquire(options.signal)
+  if (options.signal?.aborted) {
+    release()
+    throw abortError()
+  }
+  return new Promise((resolve, reject) => {
+    let request: ReturnType<typeof https.get> | null = null
+    let settled = false
+    const probeTimer = setTimeout(() => {
+      request?.destroy(
+        new AppError('MODS.PACK_DOWNLOAD_FAILED', `探测分片大小超时: ${url}`, {
+          details: { url },
+        }),
+      )
+    }, DOWNLOAD_CONNECT_TIMEOUT_MS)
+    probeTimer.unref?.()
+    const onAbort = (): void => {
+      request?.destroy(abortError())
+    }
+    const finish = (fn: () => void): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(probeTimer)
+      options.signal?.removeEventListener('abort', onAbort)
+      release()
+      fn()
+    }
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      request = https.get(parsed, {
+        timeout: DOWNLOAD_CONNECT_TIMEOUT_MS,
+        headers: { 'User-Agent': 'mc-launcher', Range: 'bytes=0-0' },
+      })
+    } catch (error) {
+      finish(() => reject(error))
+      return
+    }
+    request.on('timeout', () => {
+      request?.destroy(
+        new AppError('MODS.PACK_DOWNLOAD_FAILED', `连接超时: ${url}`, {
+          details: { url },
+        }),
+      )
+    })
+    request.on('response', (response) => {
+      response.on('error', (error) => finish(() => reject(error)))
+      const status = response.statusCode ?? 0
+      if (status >= 300 && status < 400 && response.headers.location) {
+        response.resume()
+        if (redirects >= 5) {
+          finish(() =>
+            reject(
+              new AppError('MODS.PACK_DOWNLOAD_FAILED', `重定向过多: ${url}`, {
+                details: { url },
+              }),
+            ),
+          )
+          return
+        }
+        const next = new URL(response.headers.location, parsed).toString()
+        finish(() => resolve(httpsProbeTotal(next, options, redirects + 1)))
+        return
+      }
+      if (status !== 206) {
+        // 200 = server ignored Range; anything else is handled by the normal
+        // single-connection path (with its usual error reporting/retries).
+        response.destroy()
+        finish(() => resolve(null))
+        return
+      }
+      const range = parseContentRange(response.headers['content-range'])
+      response.destroy()
+      finish(() =>
+        resolve(range && range.start === 0 && range.total !== null && range.total > 0 ? range.total : null),
+      )
+    })
+    request.on('error', (error) => finish(() => reject(error)))
+  })
+}
+
+/** Downloads one exact byte range, rejecting servers that stop honouring it. */
+async function httpsRangeChunk(
+  url: string,
+  start: number,
+  end: number,
+  options: FileDownloadOptions,
+  redirects = 0,
+): Promise<Buffer> {
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    throw new AppError('MODS.PACK_DOWNLOAD_FAILED', `下载地址无效: ${url}`)
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new AppError('MODS.PACK_DOWNLOAD_FAILED', `拒绝非 HTTPS 下载地址: ${url}`, {
+      details: { url },
+    })
+  }
+  if (options.signal?.aborted) throw abortError()
+  const release = await rangeRequestLimiter.acquire(options.signal)
+  if (options.signal?.aborted) {
+    release()
+    throw abortError()
+  }
+  return new Promise((resolve, reject) => {
+    let request: ReturnType<typeof https.get> | null = null
+    let settled = false
+    const totalTimer = setTimeout(() => {
+      request?.destroy(
+        new AppError('MODS.PACK_DOWNLOAD_FAILED', `下载超时（5 分钟）: ${url}`, {
+          details: { url },
+        }),
+      )
+    }, DOWNLOAD_TOTAL_TIMEOUT_MS)
+    totalTimer.unref?.()
+    const onAbort = (): void => {
+      request?.destroy(abortError())
+    }
+    const finish = (fn: () => void): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(totalTimer)
+      options.signal?.removeEventListener('abort', onAbort)
+      release()
+      fn()
+    }
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      request = https.get(parsed, {
+        timeout: DOWNLOAD_CONNECT_TIMEOUT_MS,
+        headers: { 'User-Agent': 'mc-launcher', Range: `bytes=${start}-${end}` },
+      })
+    } catch (error) {
+      finish(() => reject(error))
+      return
+    }
+    request.on('timeout', () => {
+      request?.destroy(
+        new AppError('MODS.PACK_DOWNLOAD_FAILED', `连接超时: ${url}`, {
+          details: { url },
+        }),
+      )
+    })
+    request.on('response', (response) => {
+      response.on('error', (error) => finish(() => reject(error)))
+      const status = response.statusCode ?? 0
+      if (status >= 300 && status < 400 && response.headers.location) {
+        response.resume()
+        if (redirects >= 5) {
+          finish(() =>
+            reject(
+              new AppError('MODS.PACK_DOWNLOAD_FAILED', `重定向过多: ${url}`, {
+                details: { url },
+              }),
+            ),
+          )
+          return
+        }
+        const next = new URL(response.headers.location, parsed).toString()
+        finish(() => resolve(httpsRangeChunk(next, start, end, options, redirects + 1)))
+        return
+      }
+      if (status === 200) {
+        // The server stopped honouring Range: abort the whole chunked attempt
+        // and let the caller fall back to one normal GET.
+        response.destroy()
+        finish(() => reject(new RangeUnsupportedError(url)))
+        return
+      }
+      if (status !== 206) {
+        response.resume()
+        finish(() =>
+          reject(
+            new AppError('MODS.PACK_DOWNLOAD_FAILED', `分片下载失败 HTTP ${status}`, {
+              retryable: status >= 500,
+              details: { url, status, range: `${start}-${end}` },
+            }),
+          ),
+        )
+        return
+      }
+      const range = parseContentRange(response.headers['content-range'])
+      if (!range || range.start !== start || range.end !== end) {
+        response.destroy()
+        finish(() => reject(new RangeUnsupportedError(url)))
+        return
+      }
+      const expected = end - start + 1
+      const chunks: Buffer[] = []
+      let total = 0
+      let done = false
+      response.on('data', (chunk: Buffer) => {
+        if (done) return
+        total += chunk.length
+        if (total > expected) {
+          done = true
+          request?.destroy()
+          finish(() =>
+            reject(
+              new AppError('MODS.PACK_DOWNLOAD_FAILED', `分片大小超出预期: ${url}`, {
+                details: { url, expected, actual: total },
+              }),
+            ),
+          )
+          return
+        }
+        chunks.push(chunk)
+        options.onBytes?.(chunk.length)
+      })
+      response.on('end', () => {
+        if (done) return
+        done = true
+        if (total !== expected) {
+          finish(() =>
+            reject(
+              new AppError('MODS.PACK_DOWNLOAD_FAILED', `分片大小不一致: ${url}`, {
+                details: { url, expected, actual: total },
+              }),
+            ),
+          )
+          return
+        }
+        finish(() => resolve(Buffer.concat(chunks, total)))
+      })
+    })
+    request.on('error', (error) => finish(() => reject(error)))
+  })
+}
+
+async function httpsDownloadChunked(
+  url: string,
+  maxBytes: number,
+  options: FileDownloadOptions,
+): Promise<Buffer> {
+  const total = await httpsProbeTotal(url, options)
+  if (total === null) return httpsDownload(url, maxBytes, options)
+  if (total > maxBytes) {
+    throw new AppError('MODS.PACK_TOO_LARGE', `文件超过大小上限: ${url}`, {
+      details: { url, bytes: total, maxBytes },
+    })
+  }
+  const ranges = planPackChunkRanges(total)
+  if (ranges.length <= 1) return httpsDownload(url, maxBytes, options)
+
+  const local = new AbortController()
+  const onAbort = (): void => local.abort()
+  if (options.signal?.aborted) throw abortError()
+  options.signal?.addEventListener('abort', onAbort, { once: true })
+  const chunkOptions: FileDownloadOptions = { ...options, signal: local.signal }
+  try {
+    const pieces = await Promise.all(
+      ranges.map((range) => httpsRangeChunk(url, range.start, range.end, chunkOptions)),
+    )
+    const data = Buffer.concat(pieces)
+    if (data.length !== total) {
+      throw new AppError('MODS.PACK_DOWNLOAD_FAILED', `分片合并大小不一致: ${url}`, {
+        details: { url, expected: total, actual: data.length },
+      })
+    }
+    return data
+  } catch (error) {
+    // Stop the sibling requests as soon as one chunk fails or the server stops
+    // honouring Range.
+    local.abort()
+    if (options.signal?.aborted) throw abortError()
+    if (!(error instanceof RangeUnsupportedError)) throw error
+  } finally {
+    options.signal?.removeEventListener('abort', onAbort)
+  }
+  return httpsDownload(url, maxBytes, options)
+}
 
 function httpsDownload(
   url: string,
@@ -176,6 +589,9 @@ export function createHttpsDownloader(): FileDownloader {
     download(url, maxBytes = MAX_PACK_FILE_BYTES, options: FileDownloadOptions = {}) {
       return httpsDownload(url, maxBytes, options)
     },
+    downloadChunked(url, maxBytes = MAX_PACK_FILE_BYTES, options: FileDownloadOptions = {}) {
+      return httpsDownloadChunked(url, maxBytes, options)
+    },
   }
 }
 
@@ -303,7 +719,13 @@ export async function downloadVerified(
     for (let attempt = 1; attempt <= attemptsPerUrl; attempt += 1) {
       if (options.signal?.aborted) throw abortError()
       try {
-        const data = await downloader.download(url, maxBytes, options)
+        const useChunked =
+          typeof downloader.downloadChunked === 'function' &&
+          typeof options.sizeHint === 'number' &&
+          options.sizeHint >= PACK_CHUNK_THRESHOLD_BYTES
+        const data = useChunked
+          ? await downloader.downloadChunked!(url, maxBytes, options)
+          : await downloader.download(url, maxBytes, options)
         if (!hashMatches(data, hashes)) {
           errors.push(`${url}: 哈希不匹配`)
           break
