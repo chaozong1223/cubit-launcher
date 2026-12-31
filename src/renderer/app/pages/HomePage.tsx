@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react'
 import type { InstanceSummary } from '@shared/instance'
 import type { LaunchExitReport, LaunchPlan, LaunchState } from '@shared/launch'
 import { useBackend } from '../data/BackendContext'
@@ -62,25 +70,63 @@ function applyInstanceOrder(items: InstanceSummary[], order: string[] | null): I
   return ordered
 }
 
-/** Move `draggedId` to the requested edge of `targetId`. */
-function moveInstanceId(
-  order: string[],
-  draggedId: string,
-  targetId: string,
-  edge: 'before' | 'after',
-): string[] {
-  const from = order.indexOf(draggedId)
-  const to = order.indexOf(targetId)
-  if (from < 0 || to < 0 || from === to) return order
-  const next = order.filter((id) => id !== draggedId)
-  const targetIndex = next.indexOf(targetId)
-  next.splice(edge === 'before' ? targetIndex : targetIndex + 1, 0, draggedId)
-  if (next.every((id, index) => id === order[index])) return order
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
+}
+
+/** Nearest ancestor that actually scrolls vertically (the app scrolls `.content`). */
+function scrollParentOf(element: HTMLElement | null): HTMLElement | null {
+  let node = element?.parentElement ?? null
+  while (node && node !== document.body && node !== document.documentElement) {
+    const overflowY = window.getComputedStyle(node).overflowY
+    if (
+      (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') &&
+      node.scrollHeight > node.clientHeight + 1
+    ) {
+      return node
+    }
+    node = node.parentElement
+  }
+  return null
+}
+
+/** Move `id` to `index` within the full instance order. */
+function moveIdToIndex(order: string[], id: string, index: number): string[] {
+  if (!order.includes(id)) return order
+  const next = order.filter((item) => item !== id)
+  next.splice(Math.max(0, Math.min(index, next.length)), 0, id)
+  if (next.every((item, position) => item === order[position])) return order
   return next
 }
 
-function closestInstanceRow(target: EventTarget | null): HTMLElement | null {
-  return target instanceof Element ? target.closest<HTMLElement>('[data-instance-id]') : null
+interface DragUi {
+  id: string
+  phase: 'dragging' | 'landing'
+  height: number
+}
+
+interface PointerDragSession {
+  id: string
+  pointerId: number
+  startClientY: number
+  lastClientY: number
+  rowTop: number
+  rowHeight: number
+  ghost: HTMLElement
+  originalOrder: string[]
+  targetIndex: number
+  phase: 'dragging' | 'landing'
+  raf: number | null
+  landingAnimation: Animation | null
+  landingStarted: boolean
+  shouldSave: boolean
+  finalOrder: string[]
+  cleanup: () => void
+  releaseCapture: () => void
 }
 
 /** Sections of the instance detail page, reachable from the hero overflow menu. */
@@ -886,15 +932,25 @@ export function HomePage() {
   const [rowMenuId, setRowMenuId] = useState<string | null>(null)
   const [expandedList, setExpandedList] = useState(false)
   const [customOrder, setCustomOrder] = useState<string[] | null>(null)
-  const [dragId, setDragId] = useState<string | null>(null)
-  const [dropTarget, setDropTarget] = useState<{ id: string; edge: 'before' | 'after' } | null>(null)
-  const [orderBusy, setOrderBusy] = useState(false)
+  const [previewOrder, setPreviewOrder] = useState<string[] | null>(null)
+  const [dragUi, setDragUi] = useState<DragUi | null>(null)
   const [orderError, setOrderError] = useState<UiErrorInfo | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
-  // FLIP snapshots: row offsetTop keyed by instance id, taken before the DOM
-  // order changes and consumed by the layout effect right after it commits.
+  // FLIP snapshots: visual row top keyed by instance id (or placeholder id),
+  // taken before the DOM order changes and consumed by the layout effect right
+  // after the commit.
   const flipBeforeRef = useRef<Map<string, number> | null>(null)
   const animationsRef = useRef<Animation[]>([])
+  const dragSessionRef = useRef<PointerDragSession | null>(null)
+  const previewOrderRef = useRef<string[] | null>(null)
+  const listedIdsRef = useRef<string[]>([])
+  // Order the backend is known to hold; a failed save rolls back to it.
+  const committedIdsRef = useRef<string[]>([])
+  // Reorder IPC calls are serialised; only the newest request may roll back.
+  const requestSeqRef = useRef(0)
+  const latestRequestSeqRef = useRef(0)
+  const reorderChainRef = useRef<Promise<void>>(Promise.resolve())
+  const pendingRollbackRef = useRef(false)
 
   // Close the per-row menu on any outside click or Escape, same as the hero menu.
   useEffect(() => {
@@ -964,29 +1020,31 @@ export function HomePage() {
 
   // Every instance is listed; long lists collapse behind a "show more" row.
   const listedInstances = useMemo(
-    () => applyInstanceOrder(instances.data ?? [], customOrder),
-    [instances.data, customOrder],
+    () => applyInstanceOrder(instances.data ?? [], previewOrder ?? customOrder),
+    [instances.data, previewOrder, customOrder],
   )
+  previewOrderRef.current = previewOrder
+  listedIdsRef.current = listedInstances.map((item) => item.id)
+
   // A fresh list from the backend already carries the saved order; drop the
   // optimistic override when the underlying data changes (import/delete/root).
   useEffect(() => {
     setCustomOrder(null)
+    committedIdsRef.current = (instances.data ?? []).map((item) => item.id)
   }, [instances.data])
 
   const captureRowPositions = () => {
+    const container = listRef.current
+    const previous = new Map<string, number>()
+    if (container) {
+      container.querySelectorAll<HTMLElement>('[data-instance-id], [data-drag-placeholder]').forEach((el) => {
+        const key = el.dataset.instanceId ?? el.dataset.dragPlaceholder
+        if (key) previous.set(key, el.getBoundingClientRect().top)
+      })
+    }
     for (const animation of animationsRef.current) animation.cancel()
     animationsRef.current = []
-    const container = listRef.current
-    if (!container) {
-      flipBeforeRef.current = null
-      return
-    }
-    const offsets = new Map<string, number>()
-    container.querySelectorAll<HTMLElement>('[data-instance-id]').forEach((el) => {
-      const id = el.dataset.instanceId
-      if (id) offsets.set(id, el.offsetTop)
-    })
-    flipBeforeRef.current = offsets
+    flipBeforeRef.current = previous
   }
 
   useLayoutEffect(() => {
@@ -994,102 +1052,382 @@ export function HomePage() {
     flipBeforeRef.current = null
     const container = listRef.current
     if (!before || !container) return
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+    if (prefersReducedMotion()) return
     const animations: Animation[] = []
-    container.querySelectorAll<HTMLElement>('[data-instance-id]').forEach((el) => {
-      const id = el.dataset.instanceId
-      const first = id ? before.get(id) : undefined
+    container.querySelectorAll<HTMLElement>('[data-instance-id], [data-drag-placeholder]').forEach((el) => {
+      const key = el.dataset.instanceId ?? el.dataset.dragPlaceholder
+      const first = key ? before.get(key) : undefined
       if (first === undefined) return
-      const delta = first - el.offsetTop
+      const delta = first - el.getBoundingClientRect().top
       if (Math.abs(delta) < 0.5) return
       animations.push(
         el.animate(
           [{ transform: `translateY(${delta}px)` }, { transform: 'translateY(0)' }],
-          { duration: 200, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+          { duration: 160, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
         ),
       )
     })
     animationsRef.current = animations
-  }, [customOrder])
+  }, [previewOrder, customOrder])
 
-  const persistOrder = async (nextItems: InstanceSummary[]) => {
-    if (orderBusy) return
-    const previous = customOrder
-    const nextIds = nextItems.map((item) => item.id)
+  // Serialise reorder writes so the backend always ends on the latest order.
+  // The UI never waits for this promise; only the newest failure may roll back.
+  const enqueueReorderSave = (nextIds: string[]) => {
+    const seq = ++requestSeqRef.current
+    latestRequestSeqRef.current = seq
+    pendingRollbackRef.current = false
+    reorderChainRef.current = reorderChainRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          await backend.instances.reorder(nextIds)
+          committedIdsRef.current = nextIds
+        } catch (cause) {
+          // A newer request supersedes this failure; its outcome decides.
+          if (seq !== latestRequestSeqRef.current) return
+          const error = describeError(cause)
+          if (dragSessionRef.current) {
+            // A drag is in flight: roll back once it finishes instead of
+            // yanking rows out from under the pointer.
+            pendingRollbackRef.current = true
+            setOrderError(error)
+            return
+          }
+          captureRowPositions()
+          setCustomOrder(committedIdsRef.current)
+          setOrderError(error)
+        }
+      })
+  }
+
+  const persistOrder = (nextIds: string[]) => {
     setOrderError(null)
     captureRowPositions()
     setCustomOrder(nextIds)
-    setOrderBusy(true)
-    try {
-      await backend.instances.reorder(nextIds)
-    } catch (cause) {
-      captureRowPositions()
-      setCustomOrder(previous)
-      setOrderError(describeError(cause))
-    } finally {
-      setOrderBusy(false)
-    }
-  }
-
-  const reorderTo = (sourceId: string, targetId: string, edge: 'before' | 'after') => {
-    if (sourceId === targetId || orderBusy) return
-    const ids = listedInstances.map((item) => item.id)
-    const nextIds = moveInstanceId(ids, sourceId, targetId, edge)
-    if (nextIds === ids) return
-    const byId = new Map(listedInstances.map((item) => [item.id, item]))
-    void persistOrder(nextIds.map((id) => byId.get(id)!).filter(Boolean))
+    enqueueReorderSave(nextIds)
   }
 
   const moveInstance = (id: string, direction: -1 | 1) => {
-    if (orderBusy) return
-    const ids = listedInstances.map((item) => item.id)
+    if (dragSessionRef.current) return
+    const ids = listedIdsRef.current
     const index = ids.indexOf(id)
     const target = index + direction
     if (index < 0 || target < 0 || target >= ids.length) return
     const nextIds = [...ids]
     ;[nextIds[index], nextIds[target]] = [nextIds[target], nextIds[index]]
-    const byId = new Map(listedInstances.map((item) => [item.id, item]))
-    void persistOrder(nextIds.map((itemId) => byId.get(itemId)!).filter(Boolean))
+    persistOrder(nextIds)
   }
 
-  const handleListDragOver = (event: DragEvent<HTMLDivElement>) => {
-    if (!dragId || orderBusy) return
+  // --- Custom pointer drag (replaces native HTML5 drag and drop) -----------
+  // A floating clone follows the pointer; the row itself becomes a placeholder
+  // slot. Crossing a neighbour's midline (plus hysteresis) updates the preview
+  // order, and FLIP animates the other rows into their new slots live.
+  const beginPointerDrag = (
+    event: ReactPointerEvent<HTMLElement>,
+    instance: InstanceSummary,
+    row: HTMLElement,
+  ) => {
+    if (event.button !== 0 || dragSessionRef.current) return
+    const container = listRef.current
+    if (!container) return
     event.preventDefault()
-    event.dataTransfer.dropEffect = 'move'
-    const row = closestInstanceRow(event.target)
-    if (!row) return
-    const targetId = row.dataset.instanceId
-    if (!targetId || targetId === dragId) {
-      if (dropTarget) setDropTarget(null)
+    event.stopPropagation()
+    setRowMenuId(null)
+
+    const rect = row.getBoundingClientRect()
+    const originalOrder = listedIdsRef.current
+    const id = instance.id
+    const startIndex = Math.max(0, originalOrder.indexOf(id))
+
+    const ghost = row.cloneNode(true) as HTMLElement
+    ghost.querySelector('.hero-more__menu')?.remove()
+    ghost.removeAttribute('data-instance-id')
+    ghost.querySelectorAll('[data-instance-id]').forEach((el) => el.removeAttribute('data-instance-id'))
+    ghost.classList.add('instance-row--floating')
+    ghost.setAttribute('aria-hidden', 'true')
+    ghost.style.position = 'fixed'
+    ghost.style.left = `${rect.left}px`
+    ghost.style.top = `${rect.top}px`
+    ghost.style.width = `${rect.width}px`
+    ghost.style.height = `${rect.height}px`
+    ghost.style.margin = '0'
+    ghost.style.boxSizing = 'border-box'
+    ghost.style.pointerEvents = 'none'
+    ghost.style.zIndex = '1000'
+    ghost.style.transformOrigin = 'center center'
+    ghost.style.transform = 'translate3d(0, 0px, 0) scale(1.012)'
+    document.body.appendChild(ghost)
+    document.body.classList.add('mcl-instance-dragging')
+
+    const ui: DragUi = { id, phase: 'dragging', height: rect.height }
+    const session: PointerDragSession = {
+      id,
+      pointerId: event.pointerId,
+      startClientY: event.clientY,
+      lastClientY: event.clientY,
+      rowTop: rect.top,
+      rowHeight: rect.height,
+      ghost,
+      originalOrder,
+      targetIndex: startIndex,
+      phase: 'dragging',
+      raf: null,
+      landingAnimation: null,
+      landingStarted: false,
+      shouldSave: false,
+      finalOrder: originalOrder,
+      cleanup: () => undefined,
+      releaseCapture: () => undefined,
+    }
+    dragSessionRef.current = session
+    previewOrderRef.current = originalOrder
+    setDragUi(ui)
+    setPreviewOrder(originalOrder)
+
+    try {
+      container.setPointerCapture(event.pointerId)
+    } catch {
+      // Pointer capture is best-effort; window listeners still follow the drag.
+    }
+    session.releaseCapture = () => {
+      try {
+        if (container.hasPointerCapture(event.pointerId)) container.releasePointerCapture(event.pointerId)
+      } catch {
+        // Already released.
+      }
+    }
+
+    const updateDrag = () => {
+      if (dragSessionRef.current !== session || session.phase !== 'dragging') return
+      const list = listRef.current
+      if (!list) return
+
+      // 1. Follow the pointer with a transform.
+      const deltaY = session.lastClientY - session.startClientY
+      ghost.style.transform = `translate3d(0, ${deltaY}px, 0) scale(1.012)`
+
+      // 2. Auto-scroll when the pointer nears the visible top/bottom edge of
+      // the main scroll area (the page scrolls inside <main class="content">).
+      const EDGE = 72
+      const MAX_SPEED = 14
+      const scroller = scrollParentOf(list)
+      const bounds = scroller
+        ? scroller.getBoundingClientRect()
+        : { top: 0, bottom: window.innerHeight }
+      let scrollDelta = 0
+      if (session.lastClientY < bounds.top + EDGE) {
+        const ratio = Math.min(1, Math.max(0, (bounds.top + EDGE - session.lastClientY) / EDGE))
+        scrollDelta = -Math.max(2, Math.round(ratio * MAX_SPEED))
+      } else if (session.lastClientY > bounds.bottom - EDGE) {
+        const ratio = Math.min(1, Math.max(0, (session.lastClientY - (bounds.bottom - EDGE)) / EDGE))
+        scrollDelta = Math.max(2, Math.round(ratio * MAX_SPEED))
+      }
+      if (scrollDelta !== 0 && scroller) scroller.scrollTop += scrollDelta
+
+      // 3. Collapsed list: reaching the "show more" toggle expands in place
+      // without interrupting the active pointer drag.
+      const more = list.querySelector<HTMLElement>('.instance-list__more')
+      if (more && more.textContent?.includes('展开全部')) {
+        const moreRect = more.getBoundingClientRect()
+        if (session.lastClientY >= moreRect.top - 16 && session.lastClientY <= moreRect.bottom + 16) {
+          setExpandedList(true)
+        }
+      }
+
+      // 4. Recompute the target slot from layout. offsetTop ignores the FLIP
+      // transforms currently animating the rows, so midpoints stay stable.
+      const slots = Array.from(
+        list.querySelectorAll<HTMLElement>('[data-instance-id], [data-drag-placeholder]'),
+      )
+      const centers = slots.map((el) => el.offsetTop + el.offsetHeight / 2).sort((a, b) => a - b)
+      if (centers.length === 0) return
+      const pointerY = session.lastClientY - list.getBoundingClientRect().top
+      const HYSTERESIS = 6
+      let target = Math.max(0, Math.min(session.targetIndex, centers.length - 1))
+      while (
+        target < centers.length - 1 &&
+        pointerY > (centers[target] + centers[target + 1]) / 2 + HYSTERESIS
+      ) {
+        target += 1
+      }
+      while (target > 0 && pointerY < (centers[target - 1] + centers[target]) / 2 - HYSTERESIS) {
+        target -= 1
+      }
+      if (target === session.targetIndex) return
+      const current = previewOrderRef.current ?? session.originalOrder
+      const next = moveIdToIndex(current, session.id, target)
+      session.targetIndex = target
+      if (next === current) return
+      captureRowPositions()
+      previewOrderRef.current = next
+      setPreviewOrder(next)
+    }
+
+    const step = () => {
+      session.raf = null
+      if (dragSessionRef.current !== session || session.phase !== 'dragging') return
+      updateDrag()
+      if (dragSessionRef.current === session && session.phase === 'dragging') {
+        session.raf = window.requestAnimationFrame(step)
+      }
+    }
+
+    const finishDrag = (cancelled: boolean) => {
+      if (session.phase !== 'dragging' || dragSessionRef.current !== session) return
+      const current = previewOrderRef.current ?? session.originalOrder
+      const moved = current.some((item, index) => item !== session.originalOrder[index])
+      session.phase = 'landing'
+      session.shouldSave = !cancelled && moved
+      session.finalOrder = current
+      if (session.raf !== null) {
+        window.cancelAnimationFrame(session.raf)
+        session.raf = null
+      }
+      session.cleanup()
+      if (cancelled && moved) {
+        // Restore the preview order; rows FLIP back while the ghost flies home.
+        captureRowPositions()
+        previewOrderRef.current = session.originalOrder
+        setPreviewOrder(session.originalOrder)
+      }
+      const landingUi: DragUi = { id: session.id, phase: 'landing', height: session.rowHeight }
+      setDragUi(landingUi)
+    }
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerId !== session.pointerId) return
+      session.lastClientY = e.clientY
+    }
+    const onPointerUp = (e: PointerEvent) => {
+      if (e.pointerId !== session.pointerId) return
+      session.lastClientY = e.clientY
+      // Account for the release position before settling.
+      updateDrag()
+      finishDrag(false)
+    }
+    const onPointerCancel = (e: PointerEvent) => {
+      if (e.pointerId !== session.pointerId) return
+      finishDrag(true)
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopPropagation()
+      finishDrag(true)
+    }
+    const onBlur = () => finishDrag(true)
+
+    session.cleanup = () => {
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerCancel)
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('blur', onBlur)
+      session.releaseCapture()
+    }
+    window.addEventListener('pointermove', onPointerMove, { passive: true })
+    window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerCancel)
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('blur', onBlur)
+
+    session.raf = window.requestAnimationFrame(step)
+  }
+
+  // Landing: once the final preview order (or the order restored by Esc) has
+  // committed, slide the floating row into its placeholder slot, then persist.
+  useLayoutEffect(() => {
+    const session = dragSessionRef.current
+    const ui = dragUi
+    if (!session || session.phase !== 'landing' || session.landingStarted) return
+    if (!ui || ui.id !== session.id) return
+    session.landingStarted = true
+    const container = listRef.current
+    const ghost = session.ghost
+    let targetTransform = 'translate3d(0, 0px, 0) scale(1)'
+    const slot = container?.querySelector<HTMLElement>('[data-drag-placeholder]')
+    if (container && slot) {
+      const slotTop = container.getBoundingClientRect().top + slot.offsetTop
+      targetTransform = `translate3d(0, ${slotTop - session.rowTop}px, 0) scale(1)`
+    }
+    const finalize = () => {
+      if (dragSessionRef.current !== session) return
+      if (session.landingAnimation) {
+        session.landingAnimation.cancel()
+        session.landingAnimation = null
+      }
+      ghost.remove()
+      document.body.classList.remove('mcl-instance-dragging')
+      const finalOrder = session.finalOrder
+      const shouldSave = session.shouldSave
+      dragSessionRef.current = null
+      // Publish the committed optimistic order before dropping the preview so
+      // the rendered order never dips back to the stale one in between.
+      if (shouldSave) {
+        setCustomOrder(finalOrder)
+      }
+      previewOrderRef.current = null
+      setDragUi(null)
+      setPreviewOrder(null)
+      if (shouldSave) {
+        pendingRollbackRef.current = false
+        enqueueReorderSave(finalOrder)
+      } else if (pendingRollbackRef.current) {
+        // A save that failed while this drag was running rolls back now.
+        pendingRollbackRef.current = false
+        captureRowPositions()
+        setCustomOrder(committedIdsRef.current)
+      }
+    }
+    if (prefersReducedMotion()) {
+      ghost.style.transform = targetTransform
+      finalize()
       return
     }
-    const rect = row.getBoundingClientRect()
-    const edge: 'before' | 'after' = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
-    if (!dropTarget || dropTarget.id !== targetId || dropTarget.edge !== edge) {
-      setDropTarget({ id: targetId, edge })
-    }
-  }
+    const from = ghost.style.transform || 'translate3d(0, 0px, 0) scale(1.012)'
+    const animation = ghost.animate(
+      [{ transform: from }, { transform: targetTransform }],
+      { duration: 180, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' },
+    )
+    session.landingAnimation = animation
+    animation.finished.then(finalize, () => undefined)
+  }, [previewOrder, dragUi])
 
-  const handleListDragLeave = (event: DragEvent<HTMLDivElement>) => {
-    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
-    if (dropTarget) setDropTarget(null)
-  }
-
-  const handleListDrop = (event: DragEvent<HTMLDivElement>) => {
-    if (!dragId || orderBusy) return
-    event.preventDefault()
-    const row = closestInstanceRow(event.target)
-    const targetId = row?.dataset.instanceId ?? dropTarget?.id ?? null
-    let edge: 'before' | 'after' = dropTarget?.edge ?? 'after'
-    if (row) {
-      const rect = row.getBoundingClientRect()
-      edge = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+  // Drop any in-flight drag / animation state when the page unmounts.
+  useEffect(() => {
+    return () => {
+      const session = dragSessionRef.current
+      if (session) {
+        if (session.raf !== null) window.cancelAnimationFrame(session.raf)
+        session.landingAnimation?.cancel()
+        session.cleanup()
+        session.ghost.remove()
+        dragSessionRef.current = null
+      }
+      document.body.classList.remove('mcl-instance-dragging')
+      for (const animation of animationsRef.current) animation.cancel()
+      animationsRef.current = []
     }
-    setDropTarget(null)
-    setDragId(null)
-    if (!targetId || targetId === dragId) return
-    reorderTo(dragId, targetId, edge)
-  }
+  }, [])
+
+  // If the list disappears mid-drag (a reload swaps in the skeleton), end the
+  // drag without saving so no floating clone is left behind.
+  useEffect(() => {
+    if (instances.status === 'ready') return
+    const session = dragSessionRef.current
+    if (!session) return
+    if (session.raf !== null) {
+      window.cancelAnimationFrame(session.raf)
+      session.raf = null
+    }
+    session.cleanup()
+    session.ghost.remove()
+    document.body.classList.remove('mcl-instance-dragging')
+    dragSessionRef.current = null
+    previewOrderRef.current = null
+    setDragUi(null)
+    setPreviewOrder(null)
+  }, [instances.status])
 
   // Collapsed by default: keep a few rows visible and put the rest behind a
   // toggle, so a long list does not push the rest of the page away.
@@ -1193,56 +1531,41 @@ export function HomePage() {
           ) : null}
           {instances.status === 'ready' && instances.data ? (
             listedInstances.length > 0 ? (
-              <div
-                className="instance-list"
-                ref={listRef}
-                onDragOver={handleListDragOver}
-                onDragLeave={handleListDragLeave}
-                onDrop={handleListDrop}
-              >
+              <div className="instance-list" ref={listRef}>
                 {shownInstances.map((instance) => {
                   const fullIndex = listedInstances.findIndex((item) => item.id === instance.id)
                   const canMoveUp = fullIndex > 0
                   const canMoveDown = fullIndex >= 0 && fullIndex < listedInstances.length - 1
-                  const rowClass = [
-                    'instance-row',
-                    selected?.id === instance.id ? 'is-current' : '',
-                    dragId === instance.id ? 'is-dragging' : '',
-                    dropTarget?.id === instance.id && dragId !== instance.id
-                      ? `is-drop-${dropTarget.edge}`
-                      : '',
-                  ].filter(Boolean).join(' ')
+                  if (dragUi && dragUi.id === instance.id) {
+                    return (
+                      <div
+                        key={instance.id}
+                        className={`instance-row instance-row--placeholder${selected?.id === instance.id ? ' is-current' : ''}`}
+                        data-drag-placeholder={instance.id}
+                        style={{ height: dragUi.height }}
+                        aria-hidden="true"
+                      />
+                    )
+                  }
                   return (
                   <div
-                    className={rowClass}
+                    className={selected?.id === instance.id ? 'instance-row is-current' : 'instance-row'}
                     key={instance.id}
                     data-instance-id={instance.id}
+                    onPointerDown={(event) => {
+                      if (event.button !== 0 || event.target !== event.currentTarget) return
+                      beginPointerDrag(event, instance, event.currentTarget)
+                    }}
                   >
                     <span
                       className="instance-row__handle"
                       role="img"
                       aria-label={`拖动调整「${instance.name}」的顺序`}
                       title="拖动调整顺序（也可以在右侧「…」菜单里上移/下移）"
-                      draggable={!orderBusy}
-                      onDragStart={(event) => {
-                        setRowMenuId(null)
-                        setDragId(instance.id)
-                        setDropTarget(null)
+                      onPointerDown={(event) => {
+                        if (event.button !== 0) return
                         const row = event.currentTarget.closest<HTMLElement>('.instance-row')
-                        if (row) {
-                          row.classList.add('is-dragging')
-                          if (typeof event.dataTransfer.setDragImage === 'function') {
-                            event.dataTransfer.setDragImage(row, 18, Math.min(24, row.offsetHeight / 2))
-                          }
-                        }
-                        event.dataTransfer.effectAllowed = 'move'
-                        event.dataTransfer.setData('text/plain', instance.id)
-                        event.stopPropagation()
-                      }}
-                      onDragEnd={(event) => {
-                        event.currentTarget.closest('.instance-row')?.classList.remove('is-dragging')
-                        setDragId(null)
-                        setDropTarget(null)
+                        if (row) beginPointerDrag(event, instance, row)
                       }}
                     >
                       <Icon name="grip" className="ico ico--sm" />
@@ -1284,7 +1607,7 @@ export function HomePage() {
                             type="button"
                             role="menuitem"
                             className="hero-more__item"
-                            disabled={orderBusy || !canMoveUp}
+                            disabled={dragUi !== null || !canMoveUp}
                             onClick={() => {
                               setRowMenuId(null)
                               moveInstance(instance.id, -1)
@@ -1297,7 +1620,7 @@ export function HomePage() {
                             type="button"
                             role="menuitem"
                             className="hero-more__item"
-                            disabled={orderBusy || !canMoveDown}
+                            disabled={dragUi !== null || !canMoveDown}
                             onClick={() => {
                               setRowMenuId(null)
                               moveInstance(instance.id, 1)

@@ -1544,6 +1544,7 @@
 .memory-bar__opt input { width: 15px; height: 15px; accent-color: var(--accent); }
 /* Compact version rows (StarCloud/PCL style) instead of a card grid. */
 .instance-list {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1564,8 +1565,7 @@
   background: transparent;
   color: inherit;
   text-align: left;
-  transition: background-color 180ms ease, color 180ms ease, opacity 140ms ease,
-    box-shadow 160ms ease, transform 140ms var(--ease-out);
+  transition: background-color 180ms ease, color 180ms ease;
 }
 .instance-row__pick {
   display: flex;
@@ -1584,29 +1584,48 @@
 }
 .instance-row:hover { background: var(--surface-2); }
 .instance-row.is-current { background: var(--accent-subtle); }
-.instance-row.is-dragging {
-  z-index: 2;
-  opacity: 0.55;
+/* Floating clone that follows the pointer while a row is being dragged. */
+.instance-row.instance-row--floating {
+  position: fixed;
+  z-index: 1000;
+  margin: 0;
+  box-sizing: border-box;
   background: var(--surface-2);
-  transform: scale(1.012);
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.18);
+  opacity: 0.96;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.32), 0 2px 6px rgba(0, 0, 0, 0.2);
+  pointer-events: none;
+  transition: none !important;
+  cursor: grabbing;
   will-change: transform;
 }
-.instance-row.is-drop-before::before,
-.instance-row.is-drop-after::after {
+.instance-row.is-current.instance-row--floating {
+  background: var(--accent-subtle);
+  box-shadow: inset 0 0 0 1px var(--accent), 0 12px 28px rgba(0, 0, 0, 0.32), 0 2px 6px rgba(0, 0, 0, 0.2);
+}
+/* Empty slot the dragged row left behind; it moves with the live preview. */
+.instance-row.instance-row--placeholder {
+  padding: 0;
+  box-sizing: border-box;
+  border: 1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  pointer-events: none;
+}
+.instance-row.is-current.instance-row--placeholder {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: var(--accent);
+}
+.instance-row.instance-row--placeholder::after {
   content: '';
   position: absolute;
   left: 30px;
-  right: 8px;
-  height: 2.5px;
+  right: 12px;
+  top: 50%;
+  height: 2px;
+  transform: translateY(-50%);
   border-radius: 999px;
   background: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
-  pointer-events: none;
-  z-index: 3;
+  opacity: 0.85;
 }
-.instance-row.is-drop-before::before { top: -2px; }
-.instance-row.is-drop-after::after { bottom: -2px; }
 .instance-row__handle {
   display: grid;
   place-items: center;
@@ -1618,10 +1637,10 @@
   cursor: grab;
   user-select: none;
   touch-action: none;
+  -webkit-user-drag: none;
 }
 .instance-row__handle:hover { background: var(--surface-3); color: var(--text-2); }
 .instance-row__handle:active { cursor: grabbing; }
-.instance-row.is-dragging .instance-row__handle { cursor: grabbing; }
 .instance-row__handle .ico { width: 16px; height: 16px; }
 .instance-row__icon {
   display: grid;
@@ -1662,9 +1681,14 @@
   color: var(--text-3);
 }
 .instance-row__stat { white-space: nowrap; }
+body.mcl-instance-dragging,
+body.mcl-instance-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
 @media (prefers-reduced-motion: reduce) {
   .instance-row { transition: none; }
-  .instance-row.is-dragging { transform: none; transition: none; }
+  .instance-row.instance-row--floating { transition: none !important; }
 }
 /* "Show more" row at the bottom of a collapsed instance list. */
 .instance-list__more {
