@@ -1892,6 +1892,15 @@ body.mcl-instance-dragging * {
   gap: 10px;
   max-width: 620px;
 }
+.custom-download__dir {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.custom-download__dir .input {
+  flex: 1;
+  min-width: 0;
+}
 .custom-download__actions {
   display: flex;
   align-items: center;

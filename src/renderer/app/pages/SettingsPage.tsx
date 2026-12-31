@@ -128,11 +128,24 @@ export function SettingsPage() {
   const [customBusy, setCustomBusy] = useState(false)
   const [customResult, setCustomResult] = useState<string | null>(null)
   const [customError, setCustomError] = useState<string | null>(null)
+  const [pickingDirectory, setPickingDirectory] = useState(false)
 
   const chooseCustomDir = async () => {
-    // No folder picker in the preload bridge yet; typing the path is supported.
+    if (pickingDirectory) return
+    setPickingDirectory(true)
+    setCustomError(null)
+    try {
+      const picked = await backend.system.pickDirectory('选择下载保存文件夹')
+      if (picked.cancelled || !picked.path) return
+      setCustomDir(picked.path)
+      setCustomResult(null)
+    } catch (cause) {
+      const info = describeError(cause)
+      setCustomError(`${info.title}：${info.detail}`)
+    } finally {
+      setPickingDirectory(false)
+    }
   }
-  void chooseCustomDir
 
   const runCustomDownload = async () => {
     setCustomBusy(true)
@@ -282,8 +295,24 @@ export function SettingsPage() {
                       <Field label="下载地址">
                         <Input value={customUrl} onChange={(event) => setCustomUrl(event.target.value)} placeholder="https://example.com/file.zip" />
                       </Field>
-                      <Field label="保存到">
-                        <Input value={customDir} onChange={(event) => setCustomDir(event.target.value)} placeholder="D:\\下载" />
+                      <Field label="保存到" htmlFor="custom-download-dir">
+                        <div className="custom-download__dir">
+                          <Input
+                            id="custom-download-dir"
+                            value={customDir}
+                            onChange={(event) => setCustomDir(event.target.value)}
+                            placeholder="D:\\下载"
+                          />
+                          <Button
+                            variant="secondary"
+                            icon="folder"
+                            loading={pickingDirectory}
+                            onClick={() => void chooseCustomDir()}
+                            title="打开系统文件夹选择框"
+                          >
+                            选择文件夹
+                          </Button>
+                        </div>
                       </Field>
                       <Field label="文件名" hint="留空则使用链接中的文件名">
                         <Input value={customName} onChange={(event) => setCustomName(event.target.value)} placeholder="可选" />
