@@ -991,6 +991,28 @@ export function HomePage() {
     setRowMenuId(null)
   }
 
+  // Clicking blank space anywhere on the page clears the explicit instance
+  // selection. Buttons, links, form controls, menus, dialogs, the row pick
+  // button and the drag handle keep their own click behaviour.
+  useEffect(() => {
+    if (!selectedId) return
+    const onDocumentClick = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null
+      if (!target) return
+      if (
+        target.closest(
+          'button, a, input, select, textarea, label, summary, [role="button"], [role="menuitem"], [role="dialog"], .instance-row__handle, .instance-row__menu',
+        )
+      ) {
+        return
+      }
+      setSelectedId(null)
+      setRowMenuId(null)
+    }
+    document.addEventListener('click', onDocumentClick)
+    return () => document.removeEventListener('click', onDocumentClick)
+  }, [selectedId])
+
   useEffect(() => {
     const refresh = () => instances.reload()
     const off = backend.instances.subscribeChanged(refresh)
