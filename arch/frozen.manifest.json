@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-11-17T17:29:09.228Z",
+  "generatedAt": "2027-01-02T08:47:19.173Z",
   "files": {
     "package.json": "a9b4d066b298102f5f18fe5e9f72f81d15586df81d1913a74268ca7930b12abf",
     "package-lock.json": "ebb16c3054b858d9e56351d1556d961e75f536dae0e68a52c307a6d825a2dc71",
     "electron.vite.config.ts": "0ca70c50c71fbd254bffc97897ee056bc36ac67f9ea224f55ac9ea32b3542e3a",
     "tsconfig.json": "7d31dbb684d8fb3e73507969f42c0b8518ec710ffd64c1a43f401fc78ca1b775",
-    "tsconfig.node.json": "5ce7b7ccf22a5ce25b4e036cd7719f3548b2ba76c7405122c887255e5981bc22",
+    "tsconfig.node.json": "7ea70587a6db8191e6661d4ba9bd8e610705a7a552526931c5a30d3f72d52b17",
     "tsconfig.web.json": "2f33a711ce94fc59f47bbb84091f062e514aa436a8a1539505f587231ea390b2",
     "src/main/index.ts": "11f90d53f37cd4a302519b2eec729f7ff37a92a0d0c4a5c0b38ddbb043effe74",
     "src/main/kernel/config.ts": "2c6ba21369e3d93826d9733ce3d5d8875220b45e94daa63324a520be42d29c5f",
