@@ -17,6 +17,14 @@ export interface NetModuleConfig {
   publicIp: string | null
   /** Whether the launcher may ask EasyTier / an IP echo service at all. */
   autoProbe: boolean
+  /**
+   * Whether the launcher may query public relay discovery endpoints and try
+   * the discovered public peers. Off by default (docs/04 §7.4); user-provided
+   * `relayPeers` are always used regardless of this switch.
+   */
+  publicRelays: boolean
+  /** Send `--disable-p2p` so every peer connection stays on relays. */
+  forceRelay: boolean
 }
 
 export const DEFAULT_NET_CONFIG: NetModuleConfig = {
@@ -27,6 +35,8 @@ export const DEFAULT_NET_CONFIG: NetModuleConfig = {
   describe: 'mc-launcher link module',
   publicIp: null,
   autoProbe: true,
+  publicRelays: false,
+  forceRelay: false,
 }
 
 export function configFile(dataRoot: string): string {
@@ -121,5 +131,7 @@ function sanitize(config: NetModuleConfig): NetModuleConfig {
     describe: typeof config.describe === 'string' ? config.describe.slice(0, 120) : 'mc-launcher link module',
     publicIp: normalizePublicHost(config.publicIp),
     autoProbe: config.autoProbe !== false,
+    publicRelays: config.publicRelays === true,
+    forceRelay: config.forceRelay === true,
   }
 }

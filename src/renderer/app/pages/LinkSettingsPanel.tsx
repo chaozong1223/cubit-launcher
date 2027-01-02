@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { NetSettings } from '@shared/net'
+import { RELAY_PRESET_PEERS, type NetSettings } from '@shared/net'
 import { useBackend } from '../data/BackendContext'
 import { describeError } from '../data/backend'
 import { useAsync } from '../data/useAsync'
@@ -70,6 +70,41 @@ export function LinkSettingsPanel() {
       setNotice(enabled ? '已开启自动探测。' : '已关闭自动探测；邀请码只含局域网地址，除非手动填写。')
       return result
     })
+
+  const togglePublicRelays = (enabled: boolean) =>
+    run('public-relays', async () => {
+      const result = await backend.link.updateSettings({ publicRelays: enabled })
+      setNotice(
+        enabled
+          ? '已开启公共中继发现：开房/加入时会向 etnode.zkitefly.eu.org 查询公共节点，并在 TCP 探测后优先尝试可达节点。'
+          : '已关闭公共中继发现：只使用下方自填或预设添加的中继节点。',
+      )
+      return result
+    })
+
+  const toggleForceRelay = (enabled: boolean) =>
+    run('force-relay', async () => {
+      const result = await backend.link.updateSettings({ forceRelay: enabled })
+      setNotice(
+        enabled
+          ? '已开启「强制仅走中继」：EasyTier 将带 --disable-p2p 启动；请确保已配置可达的中继节点。'
+          : '已关闭「强制仅走中继」，恢复 P2P/中继自动选择。',
+      )
+      return result
+    })
+
+  const addPreset = (peer: string) => {
+    if (relays.includes(peer)) return
+    if (relays.length >= 4) {
+      setError('最多配置 4 个中继节点。')
+      return
+    }
+    void run('add-preset', async () => {
+      const result = await backend.link.updateSettings({ relayPeers: [...relays, peer] })
+      setRelays(result.relayPeers)
+      setNotice(`已加入社区候选中继 ${peer}（可在合并前自行测试）。`)
+    })
+  }
 
   const probeNow = async () => {
     setBusy('probe')
@@ -204,6 +239,10 @@ export function LinkSettingsPanel() {
                   <Icon name="wifi" />局域网地址
                   <strong className="mono">{data.lanIp}</strong>
                 </span>
+                <span>
+                  <Icon name="activity" />NAT / STUN
+                  <strong className="mono">{data.stunType ?? '未知'}</strong>
+                </span>
               </div>
               {data.probeDetail ? <div className="link-settings-note">{data.probeDetail}</div> : null}
               <div className="link-settings-note link-settings-note--warn">
@@ -231,6 +270,43 @@ export function LinkSettingsPanel() {
               </div>
             </div>
 
+            <div className="setting-group">
+              <div className="setting-group__text">
+                <div className="setting-group__title">公共中继发现（默认关闭）</div>
+                <div className="setting-group__desc">
+                  默认只使用下方自填或预设添加的中继节点。开启后才会访问公共发现端点
+                  <code className="mono">etnode.zkitefly.eu.org</code> 获取公共 EasyTier 节点，并在 TCP 探测后把可达节点排在前面。
+                  公共节点非官方提供，可能不可达、随时变化，流量会经第三方节点转发（端到端仍加密）；不开启不影响自填中继。
+                </div>
+              </div>
+              <div className="setting-control">
+                <Switch
+                  checked={data.publicRelays}
+                  onChange={(enabled) => void togglePublicRelays(enabled)}
+                  label="允许公共中继发现"
+                  disabled={busy !== null}
+                />
+              </div>
+            </div>
+
+            <div className="setting-group">
+              <div className="setting-group__text">
+                <div className="setting-group__title">强制仅走中继</div>
+                <div className="setting-group__desc">
+                  向 EasyTier 传 <code className="mono">--disable-p2p</code>，所有连接都经中继转发（对称 NAT 排查时使用）。
+                  需要至少一个可用中继节点（自填或预设添加）。
+                </div>
+              </div>
+              <div className="setting-control">
+                <Switch
+                  checked={data.forceRelay}
+                  onChange={(enabled) => void toggleForceRelay(enabled)}
+                  label="强制仅走中继"
+                  disabled={busy !== null}
+                />
+              </div>
+            </div>
+
             <div className="setting-group setting-group--stack">
               <div className="setting-group__text">
                 <div className="setting-group__title">中继节点 <Badge tone="outline">{relays.length}/4</Badge></div>
@@ -253,6 +329,23 @@ export function LinkSettingsPanel() {
                   <Button size="sm" variant="secondary" icon="link" loading={busy === 'add-relay'} disabled={busy !== null} onClick={addRelay}>
                     添加
                   </Button>
+                </div>
+              </div>
+              <div className="link-settings-note">
+                社区候选（2026-12-29 在外部 runner 实测可达，非官方、不保证长期可用；点击加入后会成为你的自填中继）：
+                <div className="row gap-8" style={{ flexWrap: 'wrap', marginTop: 6 }}>
+                  {RELAY_PRESET_PEERS.filter((peer) => !relays.includes(peer)).map((peer) => (
+                    <Button
+                      key={peer}
+                      size="xs"
+                      variant="secondary"
+                      icon="plus"
+                      disabled={busy !== null || relays.length >= 4}
+                      onClick={() => addPreset(peer)}
+                    >
+                      {peer}
+                    </Button>
+                  ))}
                 </div>
               </div>
               {relays.length === 0 ? (

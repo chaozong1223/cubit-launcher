@@ -49,7 +49,7 @@ export interface TicketPayload {
   net: { name: string; secret: string }
   endpoints: TicketEndpoint[]
   tunnel: TicketTunnel
-  mc: { version: string; loader: string }
+  mc: { version: string; loader: string; loaderVersion?: string | null }
   max: number
   iat: number
   exp: number
@@ -170,7 +170,7 @@ export interface RoomIdentity {
   netSecret: Buffer
   hostPub: string
   hostName: string
-  mc: { version: string; loader: string }
+  mc: { version: string; loader: string; loaderVersion?: string | null }
   maxMembers: number
 }
 
@@ -178,6 +178,8 @@ export interface CreateIdentityInput {
   hostName: string
   mcVersion: string
   loader: string
+  /** Optional loader build (Fabric/Forge/NeoForge version); old peers ignore it. */
+  loaderVersion?: string | null
   maxMembers: number
 }
 
@@ -190,6 +192,10 @@ export function createRoomIdentity(input: CreateIdentityInput): RoomIdentity {
   // Random 256-bit capability. The six-character display code is LAN-only
   // discovery (shortcode.ts) and must never derive the tunnel/control secret.
   const netSecret = crypto.randomBytes(32)
+  const loaderVersion =
+    typeof input.loaderVersion === 'string' && input.loaderVersion.trim().length > 0
+      ? input.loaderVersion.trim().slice(0, 64)
+      : null
   return {
     roomId,
     code,
@@ -198,7 +204,11 @@ export function createRoomIdentity(input: CreateIdentityInput): RoomIdentity {
     netSecret,
     hostPub: jwk.x,
     hostName: input.hostName,
-    mc: { version: input.mcVersion, loader: input.loader },
+    mc: {
+      version: input.mcVersion,
+      loader: input.loader,
+      ...(loaderVersion ? { loaderVersion } : {}),
+    },
     maxMembers: Math.min(8, Math.max(2, input.maxMembers)),
   }
 }
@@ -393,6 +403,15 @@ function validatePayloadShape(payload: TicketPayload, code: string): void {
   }
   if (!payload.mc || typeof payload.mc.version !== 'string' || typeof payload.mc.loader !== 'string') {
     throw new LinkError('TICKET_MALFORMED', 'mc')
+  }
+  if (payload.mc.loaderVersion !== undefined && payload.mc.loaderVersion !== null) {
+    if (
+      typeof payload.mc.loaderVersion !== 'string' ||
+      payload.mc.loaderVersion.length === 0 ||
+      payload.mc.loaderVersion.length > 64
+    ) {
+      throw new LinkError('TICKET_MALFORMED', 'mc loaderVersion')
+    }
   }
   if (!Number.isInteger(payload.max) || payload.max < 2 || payload.max > 8) {
     throw new LinkError('TICKET_MALFORMED', 'max')

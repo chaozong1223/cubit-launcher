@@ -5,10 +5,28 @@ export interface Route {
   name: 'home' | 'instances' | 'instance' | 'download' | 'catalog' | 'project' | 'updates' | 'saves' | 'schematics' | 'screenshots' | 'trash' | 'link' | 'java' | 'serve' | 'sdk' | 'logs' | 'settings' | 'about' | 'spec' | 'perf'
   id?: string
   section?: string
+  /** Optional query string values (e.g. `#/download?mc=1.21.1&loader=neoforge`). */
+  query?: Record<string, string>
+}
+
+function parseQuery(raw: string): Record<string, string> | undefined {
+  const out: Record<string, string> = {}
+  for (const [key, value] of new URLSearchParams(raw)) {
+    if (key) out[key] = value
+  }
+  return Object.keys(out).length > 0 ? out : undefined
 }
 
 export function parseHash(hash: string): Route {
-  const raw = hash.replace(/^#\/?/, '')
+  const full = hash.replace(/^#\/?/, '')
+  const queryIndex = full.indexOf('?')
+  const raw = queryIndex >= 0 ? full.slice(0, queryIndex) : full
+  const query = queryIndex >= 0 ? parseQuery(full.slice(queryIndex + 1)) : undefined
+  const route = parseRoute(raw)
+  return query ? { ...route, query } : route
+}
+
+function parseRoute(raw: string): Route {
   const parts = raw.split('/').filter(Boolean)
   const [first, second] = parts
   switch (first) {

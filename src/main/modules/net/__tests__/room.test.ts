@@ -96,6 +96,10 @@ function makeRoom(options: {
   publicIp?: string | null
   autoProbe?: boolean
   relayPeers?: string[]
+  publicRelays?: boolean
+  forceRelay?: boolean
+  relayProbe?: (peer: string) => Promise<boolean>
+  discoverRelays?: typeof import('../relay-discovery').discoverRelayPeers
   probe?: (input: { cliPath: string | null; rpcPort: number | null }) => Promise<PublicIpResult>
   sleep?: (ms: number) => Promise<void>
   discoverRoom?: (
@@ -119,6 +123,10 @@ function makeRoom(options: {
     reconnectDelayMs: 10,
     publicIp: options.publicIp ?? null,
     relayPeers: options.relayPeers,
+    publicRelays: options.publicRelays,
+    forceRelay: options.forceRelay,
+    ...(options.relayProbe ? { relayProbe: options.relayProbe } : {}),
+    ...(options.discoverRelays ? { discoverRelays: options.discoverRelays } : {}),
     // Tests never touch the real network: the probe is off unless a test
     // injects its own `probe` seam.
     autoProbe: options.autoProbe ?? false,
@@ -880,25 +888,57 @@ describe('RoomService WAN endpoint and settings', () => {
     await host.dispose()
   })
 
-  it('keeps a failed probe visible instead of silently going LAN-only', async () => {
+  it('keeps a failed probe visible and stays LAN-only unless public relays are enabled', async () => {
+    let discoveredCalls = 0
     const host = makeRoom({
       tunnel: hostTunnel(),
       autoProbe: true,
       probe: async () => ({ ip: null, source: 'none', detail: '4.ipw.cn 不可达：timeout' }),
+      discoverRelays: async () => {
+        discoveredCalls += 1
+        return ['tcp://183.66.27.22:39409']
+      },
     })
     await host.create({ instanceId: 'a', transport: 'auto', consentTunnel: true })
     const payload = parseTicket((await host.copyInvite()).ticket).payload
-    // No WAN endpoint (the probe failed), but the relay path stays: shared
-    // EasyTier relays are discovered on every host start, so the invite still
-    // carries a route a member can dial without a public address.
-    // Relay discovery may return one discovered peer or the two static
-    // fallbacks depending on the network, so only assert the endpoint shape.
+    // Public discovery is opt-in (D4=B): without it the invite only carries LAN.
+    expect(discoveredCalls).toBe(0)
+    expect(payload.endpoints).toHaveLength(1)
     expect(payload.endpoints[0]?.kind).toBe('lan')
-    expect(payload.endpoints.length).toBeGreaterThanOrEqual(2)
-    expect(payload.endpoints.length).toBeLessThanOrEqual(MAX_TICKET_ENDPOINTS)
-    expect(payload.endpoints.slice(1).every((endpoint) => endpoint.kind === 'relay')).toBe(true)
     expect(host.settings().probeDetail).toContain('4.ipw.cn')
     expect(host.settings().effectivePublicIp).toBeNull()
+    expect(host.settings().publicRelays).toBe(false)
+    await host.dispose()
+  })
+
+  it('uses discovered public relays only after opt-in and ranks reachable ones first', async () => {
+    const host = makeRoom({
+      tunnel: hostTunnel(),
+      publicRelays: true,
+      relayPeers: ['tcp://user.example:11010'],
+      discoverRelays: async (userPeers) => [
+        ...userPeers,
+        'tcp://bad.example:11010',
+        'tcp://good.example:11010',
+      ],
+      relayProbe: async (peer) => peer.includes('good.example') || peer.includes('user.example'),
+    })
+    await host.create({ instanceId: 'a', transport: 'auto', consentTunnel: true })
+    const payload = parseTicket((await host.copyInvite()).ticket).payload
+    const relays = payload.endpoints
+      .filter((endpoint) => endpoint.kind === 'relay')
+      .map((endpoint) => endpoint.host)
+    expect(relays).toContain('user.example')
+    expect(relays).toContain('good.example')
+    expect(relays).toContain('bad.example')
+    expect(relays.indexOf('user.example')).toBeLessThan(relays.indexOf('bad.example'))
+    expect(relays.indexOf('good.example')).toBeLessThan(relays.indexOf('bad.example'))
+    // Settings expose only what the user configured, never discovered peers.
+    expect(host.settings().relayPeers).toEqual(['tcp://user.example:11010'])
+    expect(host.settings().publicRelays).toBe(true)
+    // A configured relay is not a relay path: the room itself is still p2p/lan.
+    expect(host.settings().forceRelay).toBe(false)
+    expect(host.status()?.tunnel.relay).toBe(false)
     await host.dispose()
   })
 
@@ -1106,5 +1146,75 @@ describe('RoomService WAN endpoint and settings', () => {
     expect(joined.transport).toBe('p2p')
     expect(joined.members.some((entry) => entry.role === 'host')).toBe(true)
     await hostControl.close()
+  })
+
+  it('previews an invite locally and rejects a loader-version mismatch with host details', async () => {
+    const identity = createRoomIdentity({
+      hostName: 'h',
+      mcVersion: '1.21.1',
+      loader: 'neoforge',
+      loaderVersion: '21.1.268',
+      maxMembers: 2,
+    })
+    const issued = issueTicket({
+      identity,
+      endpoints: [{ kind: 'lan', host: '10.0.0.2', port: 25999 }],
+      tunnel,
+      ttlSeconds: 60,
+    })
+    const member = makeRoom({
+      instance: {
+        get: () => ({
+          mcVersion: '1.21.1',
+          loader: { type: 'neoforge', version: '21.1.267' },
+        }),
+      },
+    })
+    const preview = member.previewInvite({ ticket: issued.ticket })
+    expect(preview.host).toEqual({
+      name: 'h',
+      mcVersion: '1.21.1',
+      loader: 'neoforge',
+      loaderVersion: '21.1.268',
+    })
+    expect(preview.code).toBe(identity.code)
+    expect(member.status()).toBeNull()
+
+    const result = await member.join({ ticket: issued.ticket, instanceId: 'a' })
+    expect(result.state).toBe('error')
+    expect(result.error?.code).toBe('LOADER_MISMATCH')
+    expect(result.error?.details).toMatchObject({
+      host: { mcVersion: '1.21.1', loader: 'neoforge', loaderVersion: '21.1.268' },
+      local: { loaderVersion: '21.1.267' },
+    })
+    expect(result.host.loaderVersion).toBe('21.1.268')
+  })
+
+  it('treats a legacy invite without loaderVersion as compatible', async () => {
+    const identity = createRoomIdentity({
+      hostName: 'legacy',
+      mcVersion: '1.20.1',
+      loader: 'forge',
+      maxMembers: 2,
+    })
+    const issued = issueTicket({
+      identity,
+      endpoints: [{ kind: 'lan', host: '10.0.0.2', port: 25999 }],
+      tunnel,
+      ttlSeconds: 60,
+    })
+    const member = makeRoom({
+      instance: {
+        get: () => ({
+          mcVersion: '1.20.1',
+          loader: { type: 'forge', version: '47.2.0' },
+        }),
+      },
+    })
+    expect(member.previewInvite({ ticket: issued.ticket }).host.loaderVersion).toBeUndefined()
+    // No LAN host listens here, so it ends in an error/fallback — but not a
+    // version/loader mismatch from the pre-check.
+    const result = await member.join({ ticket: issued.ticket, instanceId: 'a' })
+    expect(['VERSION_MISMATCH', 'LOADER_MISMATCH']).not.toContain(result.error?.code)
   })
 })

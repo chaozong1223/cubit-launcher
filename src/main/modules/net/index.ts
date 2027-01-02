@@ -39,6 +39,8 @@ export function register(ctx: ModuleContext): void {
     relayPeers,
     publicIp: process.env.MCL_LINK_PUBLIC_IP ?? config.publicIp,
     autoProbe: config.autoProbe,
+    publicRelays: config.publicRelays,
+    forceRelay: config.forceRelay,
   })
 
   publishService(moduleId, service)

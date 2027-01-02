@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
   MAX_RELAY_PEERS,
-  STATIC_RELAY_PEERS,
   discoverRelayPeers,
   mergeRelayPeers,
   parseRelayNodeResponse,
+  rankRelayPeers,
   resetRelayDiscoveryCache,
 } from '../relay-discovery'
 
@@ -58,11 +58,12 @@ describe('discoverRelayPeers', () => {
     expect(peers).toContain('tcp://user:1234')
   })
 
-  it('falls back to the static peers when everything is down', async () => {
-    const peers = await discoverRelayPeers([], {
+  it('returns only user peers when every discovery endpoint is down (no dead static fallback)', async () => {
+    const peers = await discoverRelayPeers(['tcp://user:1234'], {
       fetchText: async () => null,
     })
-    expect(peers).toEqual([...STATIC_RELAY_PEERS])
+    expect(peers).toEqual(['tcp://user:1234'])
+    expect(await discoverRelayPeers([], { fetchText: async () => null })).toEqual([])
   })
 
   it('caches the result and does not re-fetch within the TTL', async () => {
@@ -82,6 +83,28 @@ describe('discoverRelayPeers', () => {
         throw new Error('boom')
       },
     })
-    expect(peers).toEqual([...STATIC_RELAY_PEERS])
+    expect(peers).toEqual([])
+  })
+})
+
+describe('rankRelayPeers', () => {
+  it('puts reachable peers first, keeps unreachable at the end, and deduplicates', async () => {
+    const ranked = await rankRelayPeers(
+      ['tcp://a:1', 'tcp://b:2', 'tcp://c:3', 'tcp://a:1'],
+      {
+        probe: async (peer) => peer !== 'tcp://b:2',
+      },
+    )
+    expect(ranked.reachable).toEqual(['tcp://a:1', 'tcp://c:3'])
+    expect(ranked.unreachable).toEqual(['tcp://b:2'])
+  })
+
+  it('treats a throwing probe as unreachable instead of failing the room', async () => {
+    const ranked = await rankRelayPeers(['tcp://a:1'], {
+      probe: async () => {
+        throw new Error('blocked')
+      },
+    })
+    expect(ranked).toEqual({ reachable: [], unreachable: ['tcp://a:1'] })
   })
 })

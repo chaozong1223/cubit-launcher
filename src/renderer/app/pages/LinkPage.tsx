@@ -65,6 +65,66 @@ function TunnelBadge({ room }: { room: RoomInfo }) {
   return <Badge tone={tone} dot>{tunnel.state}{tunnel.relay ? ' · 中继' : ''}</Badge>
 }
 
+interface HostVersionInfo {
+  name?: string
+  mcVersion: string
+  loader: string
+  loaderVersion?: string | null
+}
+
+function hostVersionLabel(host: HostVersionInfo): string {
+  return `${host.mcVersion} / ${host.loader}${host.loaderVersion ? ` ${host.loaderVersion}` : ''}`
+}
+
+/** True when the selected local instance does not satisfy the host's version. */
+function hostNeedsInstall(
+  instance: { mcVersion: string | null; loader: { type: string; version: string | null } } | null | undefined,
+  host: HostVersionInfo,
+): boolean {
+  if (!instance) return false
+  if (host.mcVersion && host.mcVersion !== 'unknown' && instance.mcVersion && instance.mcVersion !== host.mcVersion) {
+    return true
+  }
+  if (host.loader && host.loader !== 'unknown' && host.loader !== 'vanilla' && instance.loader.type !== host.loader) {
+    return true
+  }
+  if (
+    host.loaderVersion &&
+    host.loader !== 'vanilla' &&
+    instance.loader.version &&
+    instance.loader.version !== host.loaderVersion
+  ) {
+    return true
+  }
+  return false
+}
+
+function HostMismatchBanner({
+  host,
+  onDownload,
+  onDismiss,
+}: {
+  host: HostVersionInfo
+  onDownload: () => void
+  onDismiss: () => void
+}) {
+  return (
+    <Banner
+      tone="warning"
+      title="缺少房主端版本"
+      actions={(
+        <>
+          <Button size="sm" variant="primary" icon="download" onClick={onDownload}>下载该版本</Button>
+          <Button size="sm" variant="ghost" icon="close" onClick={onDismiss}>关闭</Button>
+        </>
+      )}
+    >
+      房主使用 Minecraft {host.mcVersion} · {host.loader}{host.loaderVersion ? ` ${host.loaderVersion}` : ''}，
+      与当前所选实例不一致。请先到下载页安装对应版本（可预选 Minecraft 版本与加载器），完成后再回来输入房间码/邀请码。
+    </Banner>
+  )
+}
+
 function RoomView({ room, isHost, onCopyTicket, onCopyCode, onLeave, onEnter, busy, enterLabel, publicEndpoint, relayCount }: {
   room: RoomInfo
   isHost: boolean
@@ -86,7 +146,7 @@ function RoomView({ room, isHost, onCopyTicket, onCopyCode, onLeave, onEnter, bu
             <div className="eyebrow">{isHost ? '房主视图' : '成员视图'}</div>
             <h2>{room.state === 'connected' ? '房间已连接' : room.state === 'waiting' ? '等待成员加入' : `房间 · ${room.state}`}</h2>
             <div className="room-head__sub">
-              {TRANSPORT_LABEL[room.transport]} · 房主 {room.host.name} · {room.host.mcVersion} / {room.host.loader}
+              {TRANSPORT_LABEL[room.transport]} · 房主 {room.host.name} · {room.host.mcVersion} / {room.host.loader}{room.host.loaderVersion ? ` ${room.host.loaderVersion}` : ''}
             </div>
           </div>
           <div className="row gap-8"><TunnelBadge room={room} /><Badge tone={room.state === 'connected' ? 'success' : 'warning'}>{room.state}</Badge></div>
@@ -364,6 +424,7 @@ export function LinkPage() {
   const [strategyNotice, setStrategyNotice] = useState<string | null>(null)
   const [guideOpen, setGuideOpen] = useState(false)
   const [guideReady, setGuideReady] = useState(false)
+  const [pendingHost, setPendingHost] = useState<HostVersionInfo | null>(null)
   const auth = useCurrentAccount()
 
   const firstReady = useMemo(() => instances.data?.find((instance) => instance.state === 'ready') ?? null, [instances.data])
@@ -381,6 +442,9 @@ export function LinkPage() {
   // What the invite actually advertises: the net module's effective public
   // address plus the live tunnel peer port. Read from the real settings call.
   const netSettings = useAsync(() => backend.link.settings(), [])
+  useEffect(() => {
+    netSettings.reload()
+  }, [room?.state, room?.transport, room?.role])
   const publicEndpoint =
     netSettings.data?.effectivePublicIp && room?.ports.peer
       ? `${netSettings.data.effectivePublicIp}:${room.ports.peer}`
@@ -430,13 +494,66 @@ export function LinkPage() {
     void run(() => backend.link.create(input))
   }
 
+  const jumpToDownload = (host: HostVersionInfo) => {
+    const params = new URLSearchParams()
+    if (host.mcVersion && host.mcVersion !== 'unknown') params.set('mc', host.mcVersion)
+    if (host.loader && host.loader !== 'unknown') params.set('loader', host.loader)
+    if (host.loaderVersion) params.set('loaderVersion', host.loaderVersion)
+    const query = params.toString()
+    navigate(`/download${query ? `?${query}` : ''}`)
+  }
+
   const join = () => {
-    if (!invite.trim()) {
+    const ticket = invite.trim()
+    if (!ticket) {
       setActionError({ kind: 'error', title: '房间码为空', detail: '同一局域网请输入 6 位短码（如 ABC123）；跨网请粘贴房主发来的完整邀请码（以 MCL1. 开头的一整段）。', retryable: false })
       return
     }
-    void run(() => backend.link.join({ ticket: invite.trim(), instanceId: selectedInstance?.id ?? null }))
-    setRole('member')
+    if (busy || starting) return
+    setBusy(true)
+    setActionError(null)
+    setPendingHost(null)
+    void (async () => {
+      try {
+        // A full ticket can be verified locally before touching any tunnel.
+        if (ticket.startsWith('MCL1.')) {
+          const preview = await backend.link.previewInvite({ ticket })
+          if (hostNeedsInstall(selectedInstance, preview.host)) {
+            setPendingHost(preview.host)
+            return
+          }
+        }
+        const info = await backend.link.join({ ticket, instanceId: selectedInstance?.id ?? null })
+        if (info.state === 'error' && info.error) {
+          if (
+            (info.error.code === 'VERSION_MISMATCH' || info.error.code === 'LOADER_MISMATCH') &&
+            hostNeedsInstall(selectedInstance, info.host)
+          ) {
+            setPendingHost(info.host)
+          } else {
+            setActionError({
+              kind: 'error',
+              title: info.error.message,
+              detail: info.error.code,
+              code: info.error.code,
+              retryable: info.error.retryable,
+            })
+          }
+        }
+      } catch (cause) {
+        const details = (cause as { details?: { host?: HostVersionInfo } } | null)?.details
+        const host = details?.host
+        if (host && hostNeedsInstall(selectedInstance, host)) {
+          setPendingHost(host)
+        } else {
+          setActionError(describeError(cause))
+        }
+      } finally {
+        setRole('member')
+        setBusy(false)
+        link.reload()
+      }
+    })()
   }
 
   const copyInvite = () => {
@@ -628,6 +745,9 @@ export function LinkPage() {
                   <Button size="sm" variant="secondary" icon="info" onClick={() => setGuideOpen(true)}>显示进世界步骤</Button>
                 ) : null}
                 <div id="link-room">
+                  {pendingHost ? (
+                    <HostMismatchBanner host={pendingHost} onDownload={() => jumpToDownload(pendingHost)} onDismiss={() => setPendingHost(null)} />
+                  ) : null}
                   <RoomView room={room} isHost={room.role ? room.role === 'host' : role === 'host'} onCopyTicket={copyInvite} onCopyCode={copyShortCode} onLeave={() => void run(() => backend.link.leave())} onEnter={enterWorld} busy={busy || starting} enterLabel={premium ? '启动游戏并进服' : '启动游戏并进入多人菜单'} publicEndpoint={publicEndpoint} relayCount={relayCount} />
                 </div>
               </>
@@ -645,7 +765,7 @@ export function LinkPage() {
               <h3>实例一致性</h3>
               <div className="check-list">
                 <div className="check-item"><Icon name="lock" />游戏版本<span className="value">{room.host.mcVersion}</span></div>
-                <div className="check-item"><Icon name="lock" />加载器<span className="value">{room.host.loader}</span></div>
+                <div className="check-item"><Icon name="lock" />加载器<span className="value">{room.host.loader}{room.host.loaderVersion ? ` ${room.host.loaderVersion}` : ''}</span></div>
                 <div className="check-item"><Icon name="coffee" />Java<span className="value">由 launch 预检</span></div>
               </div>
             </Card>
@@ -654,7 +774,7 @@ export function LinkPage() {
               <div className="info-list">
                 <div className="info-row"><span className="info-row__label">状态</span><span className="info-row__value"><TunnelBadge room={room} /></span></div>
                 <div className="info-row"><span className="info-row__label">EasyTier</span><span className="info-row__value mono">{room.tunnel.version ?? '—'}</span></div>
-                <div className="info-row"><span className="info-row__label">中继</span><span className="info-row__value">{room.tunnel.relay ? '是' : '否'}</span></div>
+                <div className="info-row"><span className="info-row__label">当前经中继</span><span className="info-row__value">{room.tunnel.relay ? '是' : '否'}</span></div>
                 <div className="info-row"><span className="info-row__label">中继节点</span><span className="info-row__value">{relayCount > 0 ? `${relayCount} 个` : '未配置'}</span></div>
                 <div className="info-row"><span className="info-row__label">公网端点</span><span className="info-row__value mono">{publicEndpoint ?? '未写入'}</span></div>
               </div>
@@ -746,6 +866,9 @@ export function LinkPage() {
                 </>
               )}
 
+              {pendingHost ? (
+                <HostMismatchBanner host={pendingHost} onDownload={() => jumpToDownload(pendingHost)} onDismiss={() => setPendingHost(null)} />
+              ) : null}
               {actionError ? <div className="nw-inline-error">{actionError.title}：{actionError.detail}</div> : null}
             </Card>
             ) : null}

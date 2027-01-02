@@ -24,15 +24,6 @@ export const DISCOVERY_NODE_URLS = [
   'https://etnode.zkitefly.eu.org/node2',
 ] as const
 
-/**
- * Reserved fallbacks. They are behind DNS names that may not resolve on every
- * network, so they are only appended when discovery found nothing.
- */
-export const STATIC_RELAY_PEERS = [
-  'tcp://public.easytier.top:11010',
-  'tcp://public2.easytier.cn:54321',
-] as const
-
 /** Keep the peer list small: every extra peer is a connection attempt. */
 export const MAX_RELAY_PEERS = 4
 
@@ -60,6 +51,49 @@ export function parseRelayNodeResponse(body: string): string | null {
     if (!Number.isInteger(value) || value < 1 || value > 65535) return null
   }
   return line
+}
+
+export interface RankedRelayPeers {
+  reachable: string[]
+  unreachable: string[]
+}
+
+/**
+ * One-shot TCP reachability ordering for relay candidates. Unreachable peers
+ * are kept at the end (never silently dropped): a probe can be blocked while
+ * the relay itself is still reachable by EasyTier. `probe` is injectable so
+ * unit tests never touch the network.
+ */
+export async function rankRelayPeers(
+  peers: readonly string[],
+  options: {
+    probe: (peer: string) => Promise<boolean>
+    concurrency?: number
+  },
+): Promise<RankedRelayPeers> {
+  const unique = [...new Set(peers)]
+  const results: boolean[] = new Array(unique.length).fill(false)
+  const concurrency = Math.max(1, Math.min(unique.length || 1, options.concurrency ?? 4))
+  let next = 0
+  const workers = Array.from({ length: concurrency }, async () => {
+    for (;;) {
+      const index = next
+      next += 1
+      if (index >= unique.length) return
+      try {
+        results[index] = (await options.probe(unique[index] as string)) === true
+      } catch {
+        results[index] = false
+      }
+    }
+  })
+  await Promise.all(workers)
+  const reachable: string[] = []
+  const unreachable: string[] = []
+  for (let index = 0; index < unique.length; index += 1) {
+    ;(results[index] ? reachable : unreachable).push(unique[index] as string)
+  }
+  return { reachable, unreachable }
 }
 
 export function mergeRelayPeers(
@@ -155,14 +189,16 @@ export async function discoverRelayPeers(
     })
   }
 
-  const resolved = found.length > 0 ? found : [...STATIC_RELAY_PEERS]
+  // Dead static fallbacks were removed (docs/15a D4): when discovery yields
+  // nothing we simply keep the user's own relays.
+  const resolved = found
   if (resolved.length > 0) {
     cache = { peers: resolved, expiresAt: now() + ttlMs }
   }
   if (options.log) {
     options.log.info('relay peers resolved', {
       discovered: found.length,
-      source: found.length > 0 ? 'discovery' : 'static',
+    source: found.length > 0 ? 'discovery' : 'none',
       peers: resolved.length,
     })
   }

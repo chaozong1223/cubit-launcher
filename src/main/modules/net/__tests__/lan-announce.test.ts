@@ -36,6 +36,32 @@ describe('LAN room announcements', () => {
     expect(parseRoomAnnouncement(JSON.stringify({ ...announcement, mcl: 'mcl-room/1', maxMembers: 99 }))).toBeNull()
   })
 
+  it('carries an optional loaderVersion and still accepts legacy announcements without it', () => {
+    const withVersion: RoomAnnouncement = {
+      ...announcement,
+      mcVersion: '1.21.1',
+      loader: 'neoforge',
+      loaderVersion: '21.1.268',
+    }
+    expect(parseRoomAnnouncement(encodeRoomAnnouncement(withVersion))).toEqual(withVersion)
+    // Legacy datagrams have no loaderVersion field at all.
+    const legacy = parseRoomAnnouncement(JSON.stringify({
+      mcl: 'mcl-room/1',
+      code: announcement.code,
+      host: announcement.host,
+      controlPort: announcement.controlPort,
+      hostName: announcement.hostName,
+      mcVersion: announcement.mcVersion,
+      loader: announcement.loader,
+      maxMembers: announcement.maxMembers,
+    }))
+    expect(legacy).toEqual(announcement)
+    expect(legacy?.loaderVersion).toBeUndefined()
+    expect(
+      parseRoomAnnouncement(JSON.stringify({ ...withVersion, loaderVersion: 'x'.repeat(65) })),
+    ).toBeNull()
+  })
+
   it('announces a room and finds it by code over UDP multicast', async () => {
     const port = 4466
     const announcer = new RoomAnnouncer(silentLog, { port, intervalMs: 100 })

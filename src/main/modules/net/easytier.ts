@@ -93,10 +93,12 @@ export interface EasyTierManagerOptions {
 
 type HostStartInput = Omit<HostArgsInput, 'peerPort' | 'rpcPort'> & {
   relayPeers?: string[]
+  forceRelay?: boolean
 }
 
 type MemberStartInput = Omit<MemberArgsInput, 'rpcPort' | 'localControlPort' | 'localWorldPort'> & {
   relayPeers?: string[]
+  forceRelay?: boolean
 }
 
 export function sidecarEnvironment(networkSecret: string): NodeJS.ProcessEnv {
@@ -488,6 +490,7 @@ export interface TunnelStartHostInput {
   lanIp: string
   aliasIp: string
   relayPeers?: string[]
+  forceRelay?: boolean
 }
 
 export interface TunnelStartMemberInput {
@@ -497,6 +500,7 @@ export interface TunnelStartMemberInput {
   controlPort: number
   worldPort?: number | null
   relayPeers?: string[]
+  forceRelay?: boolean
 }
 
 export interface TunnelHandle {

@@ -263,4 +263,71 @@ describe('HostControl heartbeat and auth', () => {
     expect((await retry.connect()).room.code).toBe('ABC123')
     await retry.leave()
   })
+
+  it('compares optional loader versions, returns details, and accepts legacy members without the field', async () => {
+    const token = crypto.randomBytes(32)
+    const host = new HostControl({
+      code: 'ABC123',
+      token,
+      hostName: 'host',
+      mcVersion: '1.21.1',
+      loader: 'neoforge',
+      loaderVersion: '21.1.268',
+      maxMembers: 4,
+      log: silentLog,
+      heartbeatTimeoutMs: 5_000,
+    })
+    controls.push(host)
+    const port = await host.listen('127.0.0.1')
+    const baseMember: ControlMemberInput = {
+      ...member,
+      mcVersion: '1.21.1',
+      loader: 'neoforge',
+      loaderVersion: '21.1.268',
+    }
+
+    const matching = new MemberControl({
+      code: 'ABC123',
+      token,
+      endpoint: { host: '127.0.0.1', port },
+      member: baseMember,
+      log: silentLog,
+      heartbeatIntervalMs: 2_000,
+      heartbeatTimeoutMs: 5_000,
+    })
+    const welcome = await matching.connect()
+    expect(welcome.room.loaderVersion).toBe('21.1.268')
+    await matching.leave()
+
+    const mismatch = new MemberControl({
+      code: 'ABC123',
+      token,
+      endpoint: { host: '127.0.0.1', port },
+      member: { ...baseMember, id: 'm2', loaderVersion: '21.1.269' },
+      log: silentLog,
+      connectTimeoutMs: 1_000,
+    })
+    await expect(mismatch.connect()).rejects.toMatchObject({
+      code: 'LOADER_MISMATCH',
+      details: {
+        host: { mcVersion: '1.21.1', loader: 'neoforge', loaderVersion: '21.1.268' },
+        local: { mcVersion: '1.21.1', loader: 'neoforge', loaderVersion: '21.1.269' },
+      },
+    })
+
+    // An old member never sends loaderVersion; it must still connect.
+    const legacyMember: ControlMemberInput = { ...baseMember, id: 'm3' }
+    delete legacyMember.loaderVersion
+    const legacy = new MemberControl({
+      code: 'ABC123',
+      token,
+      endpoint: { host: '127.0.0.1', port },
+      member: legacyMember,
+      log: silentLog,
+      heartbeatIntervalMs: 2_000,
+      heartbeatTimeoutMs: 5_000,
+    })
+    expect((await legacy.connect()).room.code).toBe('ABC123')
+    await legacy.leave()
+  })
 })

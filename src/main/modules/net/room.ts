@@ -5,6 +5,7 @@ import type {
   ManualGuide,
   NetSettings,
   NetSettingsUpdate,
+  PreviewInviteOutput,
   PublicIpProbe,
   RoomInfo,
   RoomMember,
@@ -48,7 +49,7 @@ import {
   saveNetConfig,
 } from './config'
 import { probePublicIpv4, testRelayTcp, type PublicIpResult } from './publicip'
-import { discoverRelayPeers } from './relay-discovery'
+import { discoverRelayPeers, rankRelayPeers } from './relay-discovery'
 import {
   deriveLanJoinSecret,
   normalizeShortCode,
@@ -82,7 +83,11 @@ export interface LaunchPort {
 }
 
 export interface InstancePort {
-  get(id: string): { mcVersion: string | null; loader: { type: string }; dirName?: string | null }
+  get(id: string): {
+    mcVersion: string | null
+    loader: { type: string; version?: string | null }
+    dirName?: string | null
+  }
 }
 
 export interface RoomServiceOptions {
@@ -102,6 +107,14 @@ export interface RoomServiceOptions {
   publicIp?: string | null
   /** Whether the host may probe for a public address at all. */
   autoProbe?: boolean
+  /** Allow public relay discovery/dialling; false keeps only user relays (D4=B). */
+  publicRelays?: boolean
+  /** EasyTier `--disable-p2p` (relay-only traffic). */
+  forceRelay?: boolean
+  /** Test seam: relay reachability probe used when ordering public relays. */
+  relayProbe?: (peer: string) => Promise<boolean>
+  /** Test seam: replaces the public relay HTTP discovery. */
+  discoverRelays?: typeof discoverRelayPeers
   /** Test seam: replaces the EasyTier CLI / IP-echo probe. */
   probe?: (input: { cliPath: string | null; rpcPort: number | null }) => Promise<PublicIpResult>
   directProbeTimeoutMs?: number
@@ -134,7 +147,12 @@ export class RoomService {
   /** Set when the member joined with a six-character code instead of a ticket. */
   private shortCode: string | null = null
   /** Host identity learned from a LAN announcement / control WELCOME. */
-  private shortHost: { name: string; mcVersion: string; loader: string } | null = null
+  private shortHost: {
+    name: string
+    mcVersion: string
+    loader: string
+    loaderVersion?: string | null
+  } | null = null
   private state: RoomState = 'idle'
   private transport: Transport = 'none'
   private identity: RoomIdentity | null = null
@@ -160,6 +178,11 @@ export class RoomService {
   private detectedPublicIp: string | null = null
   private probeDetail: string | null = null
   private autoProbe = true
+  private publicRelays = false
+  private forceRelay = false
+  private stunType: string | null = null
+  private readonly relayProbe?: (peer: string) => Promise<boolean>
+  private readonly discoverRelays: typeof discoverRelayPeers
   /** In-flight probe, so a manual "probe now" cannot stack with the startup one. */
   private probing: Promise<PublicIpProbe> | null = null
   private localWorldPort: number | null = null
@@ -202,6 +225,10 @@ export class RoomService {
     this.relayPeers = [...this.configuredRelayPeers]
     this.manualPublicIp = normalizePublicHost(options.publicIp ?? null)
     this.autoProbe = options.autoProbe !== false
+    this.publicRelays = options.publicRelays === true
+    this.forceRelay = options.forceRelay === true
+    this.relayProbe = options.relayProbe
+    this.discoverRelays = options.discoverRelays ?? discoverRelayPeers
     this.lanIp = options.lanIp ?? pickLanIp()
     this.aliasIp = options.aliasIp ?? pickAliasIp()
     this.maxMembers = Math.min(8, Math.max(2, options.maxMembers ?? MAX_MEMBERS))
@@ -289,6 +316,7 @@ export class RoomService {
       hostName: '房主',
       mcVersion: instance?.mcVersion ?? 'unknown',
       loader: instance?.loader ?? 'unknown',
+      loaderVersion: instance?.loaderVersion ?? null,
       maxMembers: this.maxMembers,
     })
     this.members = [this.hostMember()]
@@ -307,6 +335,7 @@ export class RoomService {
         hostName: this.identity.hostName,
         mcVersion: this.identity.mc.version,
         loader: this.identity.mc.loader,
+        loaderVersion: this.identity.mc.loaderVersion ?? null,
         maxMembers: this.maxMembers,
         log: this.options.log,
         heartbeatTimeoutMs: this.heartbeatTimeoutMs,
@@ -379,6 +408,7 @@ export class RoomService {
       hostName: '房主',
       mcVersion: input.mcVersion ?? 'unknown',
       loader: input.loader ?? 'vanilla',
+      loaderVersion: input.loaderVersion ?? null,
       maxMembers: this.maxMembers,
     })
     this.members = [this.hostMember()]
@@ -397,6 +427,7 @@ export class RoomService {
         hostName: this.identity.hostName,
         mcVersion: this.identity.mc.version,
         loader: this.identity.mc.loader,
+        loaderVersion: this.identity.mc.loaderVersion ?? null,
         maxMembers: this.maxMembers,
         log: this.options.log,
         heartbeatTimeoutMs: this.heartbeatTimeoutMs,
@@ -429,6 +460,26 @@ export class RoomService {
       this.error = this.localize(toLinkError(error, 'ROOM_NOT_FOUND'))
       this.emit()
       return this.snapshot()
+    }
+  }
+
+  /**
+   * Validate a pasted MCL1 ticket locally and return only its public host
+   * summary. No network, no tunnel, no room state change; used by the UI to
+   * pre-check versions before joining (docs/15 §2.6).
+   */
+  previewInvite(input: { ticket: string }): PreviewInviteOutput {
+    const parsed = parseTicket(input.ticket)
+    const mc = parsed.payload.mc
+    return {
+      code: parsed.payload.code,
+      host: {
+        name: parsed.payload.host.name,
+        mcVersion: mc.version,
+        loader: mc.loader,
+        ...(mc.loaderVersion ? { loaderVersion: mc.loaderVersion } : {}),
+      },
+      expiresAt: parsed.payload.exp * 1000,
     }
   }
 
@@ -599,9 +650,14 @@ export class RoomService {
         name: announcement.hostName,
         mcVersion: announcement.mcVersion,
         loader: announcement.loader,
+        ...(announcement.loaderVersion ? { loaderVersion: announcement.loaderVersion } : {}),
       }
       this.assertMcCompatible(
-        { version: announcement.mcVersion, loader: announcement.loader },
+        {
+          version: announcement.mcVersion,
+          loader: announcement.loader,
+          loaderVersion: announcement.loaderVersion ?? null,
+        },
         input.instanceId,
       )
       const localInstance = input.instanceId ? this.lookupInstance(input.instanceId) : null
@@ -614,6 +670,9 @@ export class RoomService {
           name: '玩家',
           mcVersion: localInstance?.mcVersion ?? announcement.mcVersion,
           loader: localInstance?.loader ?? announcement.loader,
+          ...(localInstance?.loaderVersion ?? announcement.loaderVersion
+            ? { loaderVersion: localInstance?.loaderVersion ?? announcement.loaderVersion }
+            : {}),
           path: 'direct',
         },
         log: this.options.log,
@@ -634,6 +693,9 @@ export class RoomService {
         name: welcome.room.hostName,
         mcVersion: welcome.room.mcVersion,
         loader: welcome.room.loader,
+        ...(welcome.room.loaderVersion ?? announcement.loaderVersion
+          ? { loaderVersion: welcome.room.loaderVersion ?? announcement.loaderVersion }
+          : {}),
       }
       this.transport = 'lan'
       this.applyWelcome(welcome)
@@ -829,6 +891,7 @@ export class RoomService {
             detected: this.detectedPublicIp,
             autoProbe: this.autoProbe,
             detail: this.probeDetail,
+            stunType: this.stunType,
           },
           relayPeers: this.relayPeers,
           ticket: payload
@@ -909,6 +972,9 @@ export class RoomService {
       hostName: this.identity.hostName,
       mcVersion: this.identity.mc.version,
       loader: this.identity.mc.loader,
+      ...(this.identity.mc.loaderVersion
+        ? { loaderVersion: this.identity.mc.loaderVersion }
+        : {}),
       maxMembers: this.maxMembers,
     })
   }
@@ -935,6 +1001,7 @@ export class RoomService {
     this.probing = (this.options.probe ? this.options.probe(deps) : probePublicIpv4(deps))
       .then((result) => {
         this.detectedPublicIp = result.ip
+        this.stunType = result.stunType ?? null
         this.probeDetail =
           this.manualPublicIp && result.ip
             ? `已探测到 ${result.ip}，但手动填写的地址优先`
@@ -948,7 +1015,11 @@ export class RoomService {
           source: result.source,
           effective: this.effectivePublicIp(),
         })
-        return { ip: result.ip, detail: this.probeDetail }
+        return {
+          ip: result.ip,
+          detail: this.probeDetail,
+          ...(this.stunType ? { stunType: this.stunType } : {}),
+        }
       })
       .finally(() => {
         this.probing = null
@@ -970,18 +1041,15 @@ export class RoomService {
       await tunnel.ensureInstalled()
       this.tunnelState = 'starting'
       this.emit()
-      // Discover the shared relay nodes (陶瓦联机's public EasyTier peers).
-      // The static hostnames do not resolve on every network; the HTTP
-      // endpoints answer with a dialable tcp://host:port, measured 2026-11-05.
-      this.relayPeers = await discoverRelayPeers(this.configuredRelayPeers, {
-        log: this.options.log,
-      })
+      // Public discovery is opt-in (D4=B); user-configured relays always stay.
+      await this.refreshRelayPeers()
       const handle = await tunnel.startHost({
         networkName: `mcl-${this.identity.code.toLowerCase()}`,
         networkSecret: this.identity.netSecret.toString('hex'),
         lanIp: this.lanIp,
         aliasIp: this.aliasIp,
         relayPeers: this.relayPeers,
+        forceRelay: this.forceRelay,
       })
       this.tunnelHandle = handle
       this.peerPort = handle.peerPort
@@ -1014,6 +1082,27 @@ export class RoomService {
     }
   }
 
+  /**
+   * Resolve the relay list used by the sidecar and invite. Public discovery
+   * and public candidates are only touched when the user enabled them; when
+   * enabled, reachable peers are ordered first but unreachable ones stay at
+   * the end as a fallback (a TCP probe can be wrong).
+   */
+  private async refreshRelayPeers(): Promise<void> {
+    if (!this.publicRelays) {
+      this.relayPeers = [...this.configuredRelayPeers]
+      return
+    }
+    const discovered = await this.discoverRelays(this.configuredRelayPeers, {
+      log: this.options.log,
+    })
+    const probe =
+      this.relayProbe ??
+      (async (peer: string) => (await testRelayTcp(peer, { timeoutMs: 1_500 })).ok)
+    const ranked = await rankRelayPeers(discovered, { probe })
+    this.relayPeers = [...ranked.reachable, ...ranked.unreachable]
+  }
+
   // ---------- settings ----------
 
   settings(): NetSettings {
@@ -1024,11 +1113,14 @@ export class RoomService {
       effectivePublicIp: effective,
       manual: Boolean(this.manualPublicIp),
       autoProbe: this.autoProbe,
-      relayPeers: [...this.relayPeers],
+      relayPeers: [...this.configuredRelayPeers],
       maxMembers: this.maxMembers,
       lanIp: this.lanIp,
       wanPort: this.peerPort,
       probeDetail: this.probeDetail,
+      publicRelays: this.publicRelays,
+      forceRelay: this.forceRelay,
+      stunType: this.stunType,
     }
   }
 
@@ -1054,6 +1146,8 @@ export class RoomService {
       }
     }
     if (input.autoProbe !== undefined) next.autoProbe = input.autoProbe
+    if (input.publicRelays !== undefined) next.publicRelays = input.publicRelays === true
+    if (input.forceRelay !== undefined) next.forceRelay = input.forceRelay === true
     if (input.relayPeers !== undefined) {
       const peers: string[] = []
       for (const raw of input.relayPeers) {
@@ -1070,8 +1164,13 @@ export class RoomService {
 
     this.manualPublicIp = next.publicIp
     this.autoProbe = next.autoProbe
-    this.relayPeers = next.relayPeers
+    this.publicRelays = next.publicRelays
+    this.forceRelay = next.forceRelay
     this.configuredRelayPeers = [...next.relayPeers]
+    this.relayPeers = [...next.relayPeers]
+    if (this.publicRelays && this.role === 'host' && this.tunnelState === 'up') {
+      await this.refreshRelayPeers()
+    }
     if (this.manualPublicIp) {
       this.probeDetail = '使用手动填写的公网地址'
     } else if (this.detectedPublicIp) {
@@ -1163,7 +1262,7 @@ export class RoomService {
       code: payload.code,
       token: Buffer.from(payload.net.secret, 'base64url'),
       endpoint: { host: endpoint.host, port: endpoint.port },
-      member: this.memberIdentity(payload),
+      member: this.memberIdentity(payload, 'lan'),
       log: this.options.log,
       heartbeatIntervalMs: this.heartbeatIntervalMs,
       heartbeatTimeoutMs: this.heartbeatTimeoutMs,
@@ -1257,9 +1356,8 @@ export class RoomService {
     this.emit()
     try {
       await tunnel.ensureInstalled()
-      // Same discovery as the host: a member with no relay of its own still
-      // needs one to reach a room behind a symmetric NAT.
-      this.relayPeers = await discoverRelayPeers(this.relayPeers, { log: this.options.log })
+      // Public discovery is opt-in; user-configured relays are always kept.
+      await this.refreshRelayPeers()
       const handle = await tunnel.startMember({
         networkName: payload.net.name,
         networkSecret: Buffer.from(payload.net.secret, 'base64url').toString('hex'),
@@ -1267,11 +1365,16 @@ export class RoomService {
         controlPort: payload.tunnel.controlPort,
         worldPort: payload.tunnel.worldPort,
         relayPeers: this.relayPeers,
+        forceRelay: this.forceRelay,
       })
       this.tunnelHandle = handle
       this.localWorldPort = handle.localWorldPort
       this.localControlPort = handle.localControlPort
-      const welcome = await this.connectMemberControl(payload, handle.localControlPort ?? 0)
+      const welcome = await this.connectMemberControl(
+        payload,
+        handle.localControlPort ?? 0,
+        candidate.via,
+      )
       this.memberEndpoint = { host: '127.0.0.1', port: handle.localControlPort ?? 0 }
       this.transport = candidate.via === 'relay' ? 'relay' : 'p2p'
       this.tunnelState = 'up'
@@ -1304,7 +1407,11 @@ export class RoomService {
    * docs/13). A single connect therefore lost the race and reported
    * `NETWORK_UNREACHABLE` for a tunnel that was in fact fine.
    */
-  private async connectMemberControl(payload: TicketPayload, port: number): Promise<MemberWelcome> {
+  private async connectMemberControl(
+    payload: TicketPayload,
+    port: number,
+    via?: 'wan' | 'lan' | 'relay',
+  ): Promise<MemberWelcome> {
     const attempts = 4
     let lastError: unknown = null
     for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -1312,7 +1419,7 @@ export class RoomService {
         code: payload.code,
         token: Buffer.from(payload.net.secret, 'base64url'),
         endpoint: { host: '127.0.0.1', port },
-        member: this.memberIdentity(payload),
+        member: this.memberIdentity(payload, via),
         log: this.options.log,
         heartbeatIntervalMs: this.heartbeatIntervalMs,
         heartbeatTimeoutMs: this.heartbeatTimeoutMs,
@@ -1393,19 +1500,26 @@ export class RoomService {
     })
   }
 
-  private memberIdentity(payload: TicketPayload): {
+  private memberIdentity(
+    payload: TicketPayload,
+    via?: 'wan' | 'lan' | 'relay',
+  ): {
     id: string
     name: string
     mcVersion: string
     loader: string
+    loaderVersion?: string | null
     path: 'direct' | 'relay'
   } {
+    const instance = this.instanceId ? this.lookupInstance(this.instanceId) : null
+    const loaderVersion = instance?.loaderVersion ?? payload.mc.loaderVersion ?? null
     return {
       id: this.randomId(),
       name: '玩家',
-      mcVersion: payload.mc.version,
-      loader: payload.mc.loader,
-      path: this.transport === 'relay' ? 'relay' : 'direct',
+      mcVersion: instance?.mcVersion ?? payload.mc.version,
+      loader: instance?.loader ?? payload.mc.loader,
+      ...(loaderVersion ? { loaderVersion } : {}),
+      path: via ? (via === 'relay' ? 'relay' : 'direct') : this.transport === 'relay' ? 'relay' : 'direct',
     }
   }
 
@@ -1501,7 +1615,7 @@ export class RoomService {
         code: this.parsed.code,
         token: Buffer.from(this.parsed.net.secret, 'base64url'),
         endpoint,
-        member: this.memberIdentity(this.parsed),
+        member: this.memberIdentity(this.parsed, this.transport === 'relay' ? 'relay' : undefined),
         log: this.options.log,
         heartbeatIntervalMs: this.heartbeatIntervalMs,
         heartbeatTimeoutMs: this.heartbeatTimeoutMs,
@@ -1656,37 +1770,69 @@ export class RoomService {
   }
 
   private assertMcCompatible(
-    host: { version: string; loader: string },
+    host: { version: string; loader: string; loaderVersion?: string | null },
     instanceId: string | null,
   ): void {
     if (!instanceId) return
     const instance = this.lookupInstance(instanceId)
     if (!instance) return
+    const hostInfo = {
+      mcVersion: host.version,
+      loader: host.loader,
+      loaderVersion: host.loaderVersion ?? null,
+    }
+    const local = {
+      mcVersion: instance.mcVersion ?? 'unknown',
+      loader: instance.loader,
+      loaderVersion: instance.loaderVersion ?? null,
+    }
     if (
       instance.mcVersion &&
       host.version !== 'unknown' &&
       instance.mcVersion !== host.version
     ) {
-      throw new LinkError('VERSION_MISMATCH', `host ${host.version}, local ${instance.mcVersion}`)
+      throw new LinkError('VERSION_MISMATCH', `host ${host.version}, local ${instance.mcVersion}`, {
+        details: { host: hostInfo, local },
+      })
     }
     if (
       instance.loader &&
       host.loader !== 'unknown' &&
       instance.loader !== host.loader
     ) {
-      throw new LinkError('LOADER_MISMATCH', `host ${host.loader}, local ${instance.loader}`)
+      throw new LinkError('LOADER_MISMATCH', `host ${host.loader}, local ${instance.loader}`, {
+        details: { host: hostInfo, local },
+      })
+    }
+    if (
+      host.loaderVersion &&
+      instance.loaderVersion &&
+      host.loader !== 'vanilla' &&
+      host.loaderVersion !== instance.loaderVersion
+    ) {
+      throw new LinkError(
+        'LOADER_MISMATCH',
+        `host ${host.loader} ${host.loaderVersion}, local ${instance.loader} ${instance.loaderVersion}`,
+        { details: { host: hostInfo, local } },
+      )
     }
   }
 
   private lookupInstance(
     instanceId: string,
-  ): { mcVersion: string | null; loader: string; dirName: string | null } | null {
+  ): {
+    mcVersion: string | null
+    loader: string
+    loaderVersion: string | null
+    dirName: string | null
+  } | null {
     try {
       const instance = this.options.instance?.get(instanceId)
       if (!instance) return null
       return {
         mcVersion: instance.mcVersion,
         loader: instance.loader.type,
+        loaderVersion: instance.loader.version ?? null,
         dirName: instance.dirName ?? null,
       }
     } catch {
@@ -1738,7 +1884,12 @@ export class RoomService {
     const payload = this.ticket?.payload ?? this.parsed
     const code = this.shortCode ?? (payload ? normalizeCode(payload.code) : '000000')
     const host = payload
-      ? { name: payload.host.name, mcVersion: payload.mc.version, loader: payload.mc.loader }
+      ? {
+          name: payload.host.name,
+          mcVersion: payload.mc.version,
+          loader: payload.mc.loader,
+          ...(payload.mc.loaderVersion ? { loaderVersion: payload.mc.loaderVersion } : {}),
+        }
       : this.shortHost
         ? { ...this.shortHost }
         : { name: '房主', mcVersion: 'unknown', loader: 'unknown' }
@@ -1751,7 +1902,7 @@ export class RoomService {
       tunnel: {
         state: this.tunnelState,
         version: this.tunnelState === 'idle' ? null : EASYTIER_VERSION,
-        relay: this.transport === 'relay' || this.relayPeers.length > 0,
+        relay: this.transport === 'relay',
       },
       world: this.world,
       ports: {
@@ -1766,7 +1917,12 @@ export class RoomService {
       maxMembers: this.maxMembers,
       expiresAt: payload ? payload.exp * 1000 : null,
       error: this.error
-        ? { code: this.error.code, message: this.error.message, retryable: this.error.retryable }
+        ? {
+            code: this.error.code,
+            message: this.error.message,
+            retryable: this.error.retryable,
+            ...(this.error.details ? { details: this.error.details } : {}),
+          }
         : null,
     }
   }

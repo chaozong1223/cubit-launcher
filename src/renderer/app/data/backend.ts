@@ -254,6 +254,8 @@ export interface UiErrorInfo {
   technical?: string
   /** Low-level cause code such as ENOENT/EPIPE (IP details.causeCode). */
   causeCode?: string
+  /** Domain details preserved by the main-process error shaper (never secrets). */
+  details?: Record<string, unknown>
 }
 
 export function describeError(error: unknown): UiErrorInfo {
@@ -287,6 +289,7 @@ export function describeError(error: unknown): UiErrorInfo {
       detail: error.message,
       code: error.code,
       retryable: error.retryable,
+      ...(error.details ? { details: error.details } : {}),
       ...(typeof error.details?.technicalMessage === 'string'
         ? { technical: error.details.technicalMessage }
         : {}),
@@ -563,6 +566,7 @@ const CH = {
   netCreate: channelOf('net', 'create'),
   netShareServer: channelOf('net', 'shareServer'),
   netJoin: channelOf('net', 'join'),
+  netPreviewInvite: channelOf('net', 'previewInvite'),
   netLeave: channelOf('net', 'leave'),
   netCopyInvite: channelOf('net', 'copyInvite'),
   netEnterWorld: channelOf('net', 'enterWorld'),
@@ -937,6 +941,11 @@ export interface Backend {
     create(input: CreateRoomInput): Promise<RoomInfo>
     shareServer(input: ShareServerInput): Promise<RoomInfo>
     join(input: JoinRoomInput): Promise<RoomInfo>
+    previewInvite(input: { ticket: string }): Promise<{
+      code: string
+      host: { name: string; mcVersion: string; loader: string; loaderVersion?: string | null }
+      expiresAt: number
+    }>
     leave(): Promise<{ ok: boolean }>
     copyInvite(): Promise<CopyInviteOutput>
     enterWorld(input: EnterWorldInput): Promise<{ sessionId: string; server: { host: string; port: number } }>
@@ -1320,6 +1329,12 @@ export const ipcBackend: Backend = {
     create: (input) => invoke<RoomInfo>('创建房间', CH.netCreate, input),
     shareServer: (input) => invoke<RoomInfo>('分享服务器到联机', CH.netShareServer, input),
     join: (input) => invoke<RoomInfo>('加入房间', CH.netJoin, input),
+    previewInvite: (input) =>
+      invoke<{
+        code: string
+        host: { name: string; mcVersion: string; loader: string; loaderVersion?: string | null }
+        expiresAt: number
+      }>('预览邀请码', CH.netPreviewInvite, input),
     leave: () => invoke<{ ok: boolean }>('离开房间', CH.netLeave),
     copyInvite: () => invoke<CopyInviteOutput>('复制邀请码', CH.netCopyInvite),
     enterWorld: (input) =>

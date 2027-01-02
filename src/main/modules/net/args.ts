@@ -19,6 +19,8 @@ export interface HostArgsInput {
   rpcPort: number
   aliasIp: string
   relayPeers?: string[]
+  /** Add `--disable-p2p` (relay-only mode). */
+  forceRelay?: boolean
   vip?: string
   disableIpv6?: boolean
 }
@@ -33,6 +35,8 @@ export interface MemberArgsInput {
   worldPort?: number | null
   controlPort: number
   relayPeers?: string[]
+  /** Add `--disable-p2p` (relay-only mode). */
+  forceRelay?: boolean
   vip?: string
   disableIpv6?: boolean
 }
@@ -153,6 +157,7 @@ export function buildHostArgs(input: HostArgsInput): string[] {
     assertPeerUsable(peer)
     args.push('-p', peer)
   }
+  if (input.forceRelay === true) args.push('--disable-p2p')
   return args
 }
 
@@ -192,6 +197,7 @@ export function buildMemberArgs(input: MemberArgsInput): string[] {
     assertPeerUsable(peer)
     args.push('-p', peer)
   }
+  if (input.forceRelay === true) args.push('--disable-p2p')
   return args
 }
 

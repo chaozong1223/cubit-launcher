@@ -19,6 +19,8 @@ export interface ControlMemberInput {
   name: string
   mcVersion: string
   loader: string
+  /** Optional loader build; omitted by legacy clients. */
+  loaderVersion?: string | null
   path: 'direct' | 'relay'
 }
 
@@ -39,6 +41,7 @@ export interface HostControlOptions {
   hostName: string
   mcVersion: string
   loader: string
+  loaderVersion?: string | null
   maxMembers: number
   log: ScopedLogger
   heartbeatTimeoutMs?: number
@@ -174,9 +177,18 @@ export class HostControl {
       this.unauthenticated.delete(socket)
     }
 
-    const fail = (code: string, message: string): void => {
+    const fail = (
+      code: string,
+      message: string,
+      details?: Record<string, unknown>,
+    ): void => {
       clearHandshake()
-      this.send(socket, { t: 'ERROR', code, message })
+      this.send(socket, {
+        t: 'ERROR',
+        code,
+        message,
+        ...(details ? { details } : {}),
+      })
       socket.end()
     }
 
@@ -230,7 +242,7 @@ export class HostControl {
             fail,
           })
           if (error) {
-            fail(error.code, error.message)
+            fail(error.code, error.message, error.details)
             return
           }
           if (authenticated) clearHandshake()
@@ -263,9 +275,9 @@ export class HostControl {
       authToken: Buffer | null
       allowLanCode: boolean
       setAuthToken: (value: Buffer | null) => void
-      fail: (code: string, message: string) => void
+      fail: (code: string, message: string, details?: Record<string, unknown>) => void
     },
-  ): { code: string; message: string } | null {
+  ): { code: string; message: string; details?: Record<string, unknown> } | null {
     const type = message.t
     if (type === 'HELLO') {
       try {
@@ -289,6 +301,16 @@ export class HostControl {
         ) {
           throw new LinkError('AUTH_FAILED', 'member shape')
         }
+        const rawLoaderVersion = rawMember.loaderVersion
+        if (
+          rawLoaderVersion !== undefined &&
+          rawLoaderVersion !== null &&
+          (typeof rawLoaderVersion !== 'string' ||
+            rawLoaderVersion.length === 0 ||
+            rawLoaderVersion.length > 64)
+        ) {
+          throw new LinkError('AUTH_FAILED', 'member loaderVersion shape')
+        }
         const authInput = {
           code: this.options.code,
           nonce: message.nonce,
@@ -309,11 +331,36 @@ export class HostControl {
           this.noteAuthFailure(remoteIp(socket.remoteAddress))
           throw new LinkError('AUTH_FAILED', 'bad auth')
         }
+        const local = {
+          mcVersion: rawMember.mcVersion,
+          loader: rawMember.loader,
+          loaderVersion: typeof rawLoaderVersion === 'string' ? rawLoaderVersion : null,
+        }
+        const host = {
+          mcVersion: this.options.mcVersion,
+          loader: this.options.loader,
+          loaderVersion: this.options.loaderVersion ?? null,
+        }
         if (rawMember.mcVersion !== this.options.mcVersion) {
-          throw new LinkError('VERSION_MISMATCH', `host ${this.options.mcVersion}, member ${rawMember.mcVersion}`)
+          throw new LinkError(
+            'VERSION_MISMATCH',
+            `host ${this.options.mcVersion}, member ${rawMember.mcVersion}`,
+            { details: { host, local } },
+          )
         }
         if (rawMember.loader !== this.options.loader) {
-          throw new LinkError('LOADER_MISMATCH', `host ${this.options.loader}, member ${rawMember.loader}`)
+          throw new LinkError(
+            'LOADER_MISMATCH',
+            `host ${this.options.loader}, member ${rawMember.loader}`,
+            { details: { host, local } },
+          )
+        }
+        if (host.loaderVersion && local.loaderVersion && host.loaderVersion !== local.loaderVersion) {
+          throw new LinkError(
+            'LOADER_MISMATCH',
+            `host ${this.options.loader} ${host.loaderVersion}, member ${local.loaderVersion}`,
+            { details: { host, local } },
+          )
         }
         if (this.memberMap.size >= this.options.maxMembers) {
           throw new LinkError('ROOM_FULL', `max ${this.options.maxMembers}`)
@@ -349,6 +396,7 @@ export class HostControl {
             max: this.options.maxMembers,
             mcVersion: this.options.mcVersion,
             loader: this.options.loader,
+            ...(this.options.loaderVersion ? { loaderVersion: this.options.loaderVersion } : {}),
           },
           members: this.snapshot(),
           world: this.world,
@@ -358,7 +406,13 @@ export class HostControl {
         this.broadcastMembers()
         return null
       } catch (error) {
-        if (error instanceof LinkError) return { code: error.code, message: error.message }
+        if (error instanceof LinkError) {
+          return {
+            code: error.code,
+            message: error.message,
+            ...(error.details ? { details: error.details } : {}),
+          }
+        }
         return { code: 'AUTH_FAILED', message: error instanceof Error ? error.message : String(error) }
       }
     }
@@ -515,6 +569,7 @@ export interface MemberWelcome {
     max: number
     mcVersion: string
     loader: string
+    loaderVersion?: string | null
   }
   members: RoomMember[]
   world: WorldInfo
@@ -681,7 +736,15 @@ export class MemberControl {
     }
     if (type === 'ERROR') {
       const code = typeof message.code === 'string' ? message.code : 'AUTH_FAILED'
-      return new LinkError(code as LinkError['code'], String(message.message ?? code))
+      const details =
+        message.details && typeof message.details === 'object' && !Array.isArray(message.details)
+          ? (message.details as Record<string, unknown>)
+          : undefined
+      return new LinkError(
+        code as LinkError['code'],
+        String(message.message ?? code),
+        details ? { details } : {},
+      )
     }
     return new LinkError('TICKET_MALFORMED', `unknown message ${String(type)}`)
   }

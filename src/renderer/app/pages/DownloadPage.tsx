@@ -6,7 +6,7 @@ import { useBackend } from '../data/BackendContext'
 import { describeError, type UiErrorInfo } from '../data/backend'
 import { useAsync } from '../data/useAsync'
 import { useSystem } from '../system'
-import { navigate } from '../router'
+import { navigate, useRoute } from '../router'
 import {
   Badge,
   Banner,
@@ -210,6 +210,16 @@ function ImportTaskCard({ progress }: { progress: ModpackImportProgress }) {
 export function DownloadPage() {
   const backend = useBackend()
   const system = useSystem()
+  const route = useRoute()
+  const prefill = useMemo(() => {
+    const q = route.query
+    if (!q) return null
+    const mc = (q.mc ?? '').trim()
+    const loader = (q.loader ?? '').trim().toLowerCase()
+    const loaderVersion = (q.loaderVersion ?? '').trim()
+    if (!mc && !loader && !loaderVersion) return null
+    return { mc: mc || null, loader: loader || null, loaderVersion: loaderVersion || null }
+  }, [route.query])
   const sources = useAsync(() => backend.downloads.sources(), [])
   const manifest = useAsync(() => backend.downloads.manifest(false), [])
   const java = useAsync(() => backend.java.detect(false), [])
@@ -219,6 +229,8 @@ export function DownloadPage() {
   const [mcTab, setMcTab] = useState<McTab>('release')
   const [mcQuery, setMcQuery] = useState('')
   const [loaderVersion, setLoaderVersion] = useState('')
+  const [prefillLoaderResolved, setPrefillLoaderResolved] = useState(false)
+  const [loaderTouched, setLoaderTouched] = useState(false)
   const [loaderProgress, setLoaderProgress] = useState<LoaderProgress | null>(null)
   const [loaderLines, setLoaderLines] = useState<string[]>([])
   const [loaderError, setLoaderError] = useState<UiErrorInfo | null>(null)
@@ -293,16 +305,74 @@ export function DownloadPage() {
   }, [backend, tasks.reload])
 
   useEffect(() => {
+    setPrefillLoaderResolved(false)
+    setLoaderTouched(false)
+  }, [prefill])
+
+  useEffect(() => {
+    if (!prefill || !prefill.mc) return
+    if (manifest.status !== 'ready' || !manifest.data) return
+    if (manifest.data.versions.some((version) => version.id === prefill.mc)) {
+      setVersionId((current) => (current === prefill.mc ? current : (prefill.mc as string)))
+    }
+  }, [prefill, manifest.status, manifest.data])
+
+  useEffect(() => {
+    if (!prefill || !prefill.loader) return
+    if (!TYPES.some((item) => item.value === prefill.loader)) return
+    setType(prefill.loader as InstallType)
+  }, [prefill])
+
+  // Resolve the preselector's exact loader version once the real loader list
+  // for the selected type/MC arrives. Missing versions stay blank instead of
+  // silently falling back to "recommended".
+  useEffect(() => {
+    if (prefillLoaderResolved) return
+    if (loaderTouched) {
+      setPrefillLoaderResolved(true)
+      return
+    }
+    const requested = prefill?.loaderVersion ?? null
+    if (!requested) {
+      setPrefillLoaderResolved(true)
+      return
+    }
+    if (!loaderType || !versionId) return
+    if (loaderList.status !== 'ready' || !loaderList.data) return
+    const exists = loaderList.data.versions.some((version) => version.version === requested)
+    setLoaderVersion(exists ? requested : '')
+    setPrefillLoaderResolved(true)
+  }, [
+    prefillLoaderResolved,
+    loaderTouched,
+    prefill?.loaderVersion,
+    loaderType,
+    versionId,
+    loaderList.status,
+    loaderList.data,
+  ])
+
+  useEffect(() => {
     if (!loaderType) {
       setLoaderVersion('')
       return
     }
     const versions = loaderList.data?.versions ?? []
     if (versions.length === 0) return
+    const requested = prefill?.loaderVersion ?? ''
+    if (requested && !loaderTouched) {
+      if (!prefillLoaderResolved) return
+      if (versions.some((version) => version.version === requested)) {
+        if (loaderVersion !== requested) setLoaderVersion(requested)
+      } else if (loaderVersion !== '') {
+        setLoaderVersion('')
+      }
+      return
+    }
     if (!versions.some((version) => version.version === loaderVersion)) {
       setLoaderVersion((versions.find((version) => version.recommended) ?? versions.find((version) => version.stable) ?? versions[0]).version)
     }
-  }, [loaderType, loaderList.data, loaderVersion])
+  }, [loaderType, loaderList.data, loaderVersion, prefill?.loaderVersion, loaderTouched, prefillLoaderResolved])
 
   const versions = manifest.data?.versions ?? []
   const selected = versions.find((version) => version.id === versionId) ?? null
@@ -331,6 +401,7 @@ export function DownloadPage() {
     .slice(0, 60)
   const pickVersion = (id: string) => {
     setVersionId(id)
+    setLoaderTouched(true)
     setPlan(null)
     setPlanError(null)
   }
@@ -349,6 +420,26 @@ export function DownloadPage() {
   const loaderChoice = loaderVersions.find((version) => version.version === loaderVersion) ?? null
   const loaderReady = type === 'vanilla' || Boolean(loaderVersion) && loaderList.status === 'ready'
   const canInstall = typeInfo?.supported === true && Boolean(versionId) && !manifestPending && !downloadPending && loaderReady
+  const prefillLoaderLabel = prefill?.loader
+    ? (TYPES.find((item) => item.value === prefill.loader)?.label ?? prefill.loader)
+    : '未知'
+  const prefillMcMissing = Boolean(
+    prefill?.mc &&
+      manifest.status === 'ready' &&
+      manifest.data &&
+      !manifest.data.versions.some((version) => version.id === prefill.mc),
+  )
+  const prefillLoaderUnsupported = Boolean(
+    prefill?.loader && !TYPES.some((item) => item.value === prefill.loader),
+  )
+  const prefillLoaderMissing = Boolean(
+    prefill?.loaderVersion &&
+      loaderType &&
+      versionId &&
+      loaderList.status === 'ready' &&
+      loaderList.data &&
+      !loaderList.data.versions.some((version) => version.version === prefill.loaderVersion),
+  )
 
   const mergedTasks = useMemo(() => {
     const map = new Map<string, DownloadProgress>()
@@ -518,6 +609,23 @@ export function DownloadPage() {
         </Banner>
       ) : null}
 
+      {prefill ? (
+        <Banner
+          tone="info"
+          title={`来自联机房间：房主使用 Minecraft ${prefill.mc ?? '未知'} · ${prefillLoaderLabel}${prefill.loaderVersion ? ` ${prefill.loaderVersion}` : ''}`}
+          actions={(
+            <Button size="xs" variant="ghost" onClick={() => navigate('/download')}>
+              清除预选
+            </Button>
+          )}
+        >
+          已按房间信息预选版本与加载器，请确认后点击「开始安装」。
+          {prefillMcMissing ? ` 版本清单中没有 Minecraft ${prefill.mc}，请手动选择可用版本。` : ''}
+          {prefillLoaderUnsupported ? ` 加载器类型「${prefill.loader}」不受支持。` : ''}
+          {prefillLoaderMissing ? ` 未找到加载器版本 ${prefill.loaderVersion}，请手动选择兼容版本。` : ''}
+        </Banner>
+      ) : null}
+
       <div className="ver-picker" id="dl-versions">
         {/* Quick picks stay visible even when the long list is collapsed. */}
         <div className="ver-heroes">
@@ -627,7 +735,7 @@ export function DownloadPage() {
                 type="button"
                 role="tab"
                 aria-selected={type === option.value}
-                onClick={() => setType(option.value)}
+                onClick={() => { setType(option.value); setLoaderTouched(true) }}
               >
                 {option.label}
               </button>
@@ -653,7 +761,7 @@ export function DownloadPage() {
               <Select
                 aria-label="Minecraft 版本"
                 value={versionId}
-                onChange={(event) => { setVersionId(event.target.value); setPlan(null); setPlanError(null) }}
+                onChange={(event) => { setVersionId(event.target.value); setLoaderTouched(true); setPlan(null); setPlanError(null) }}
                 disabled={manifest.status !== 'ready'}
               >
                 <option value="">{manifest.status === 'loading' ? '正在读取版本清单…' : manifestInfo ? '版本清单不可用' : '选择一个版本'}</option>
@@ -695,7 +803,7 @@ export function DownloadPage() {
               <Select
                 aria-label="加载器版本"
                 value={loaderVersion}
-                onChange={(event) => setLoaderVersion(event.target.value)}
+                onChange={(event) => { setLoaderVersion(event.target.value); setLoaderTouched(true) }}
                 disabled={type === 'vanilla' || !versionId || loaderList.status !== 'ready'}
               >
                 <option value="">

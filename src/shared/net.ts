@@ -166,6 +166,7 @@ export const LinkErrorSchema = z.object({
   code: z.string(),
   message: z.string(),
   retryable: z.boolean(),
+  details: z.record(z.string(), z.unknown()).optional(),
 })
 export type LinkErrorInfo = z.infer<typeof LinkErrorSchema>
 
@@ -199,6 +200,7 @@ export const RoomInfoSchema = z.object({
     name: z.string(),
     mcVersion: z.string(),
     loader: z.string(),
+    loaderVersion: z.string().nullable().optional(),
   }),
   maxMembers: z.number().int().min(2).max(8),
   expiresAt: z.number().int().nullable(),
@@ -267,6 +269,12 @@ export const NetSettingsSchema = z.object({
   wanPort: z.number().int().nullable(),
   /** Why the last probe failed, for the settings page. */
   probeDetail: z.string().nullable(),
+  /** Whether the host/member may query public relay discovery endpoints. */
+  publicRelays: z.boolean().default(false),
+  /** Send `--disable-p2p` to EasyTier so traffic stays on relays. */
+  forceRelay: z.boolean().default(false),
+  /** Last `UDP Stun Type` reported by EasyTier (Unknown/FullCone/...). */
+  stunType: z.string().nullable().default(null),
 })
 export type NetSettings = z.infer<typeof NetSettingsSchema>
 
@@ -275,12 +283,15 @@ export const NetSettingsUpdateSchema = z.object({
   manualPublicIp: z.string().max(255).optional(),
   autoProbe: z.boolean().optional(),
   relayPeers: z.array(z.string().max(255)).max(4).optional(),
+  publicRelays: z.boolean().optional(),
+  forceRelay: z.boolean().optional(),
 })
 export type NetSettingsUpdate = z.infer<typeof NetSettingsUpdateSchema>
 
 export const PublicIpProbeSchema = z.object({
   ip: z.string().nullable(),
   detail: z.string(),
+  stunType: z.string().nullable().optional(),
 })
 export type PublicIpProbe = z.infer<typeof PublicIpProbeSchema>
 
@@ -303,8 +314,36 @@ export const ShareServerInputSchema = z.object({
   mcVersion: z.string().max(64).nullable().default(null),
   /** The server's real loader, so modded clients pass the version/loader check. */
   loader: ServerLoader.optional(),
+  /** Optional loader build for version-precise matching; old callers omit it. */
+  loaderVersion: z.string().max(64).nullable().optional(),
 })
 export type ShareServerInput = z.infer<typeof ShareServerInputSchema>
+
+export const PreviewInviteInputSchema = z.object({ ticket: z.string().min(1).max(4096) })
+export const PreviewInviteOutputSchema = z.object({
+  code: z.string().length(6),
+  host: z.object({
+    name: z.string(),
+    mcVersion: z.string(),
+    loader: z.string(),
+    loaderVersion: z.string().nullable().optional(),
+  }),
+  expiresAt: z.number().int(),
+})
+export type PreviewInviteInput = z.infer<typeof PreviewInviteInputSchema>
+export type PreviewInviteOutput = z.infer<typeof PreviewInviteOutputSchema>
+
+/**
+ * Community relay candidates measured reachable from an Azure runner on
+ * 2026-12-29 (docs/13 §7.2). They are only offered as one-click presets and
+ * are never enabled or dialled unless the user adds them.
+ */
+export const RELAY_PRESET_PEERS = [
+  'tcp://us01.225284.xyz:11010',
+  'tcp://easytier.weiai.org.cn:11010',
+  'tcp://183.230.36.171:11010',
+  'tcp://et.basd1.de:11010',
+] as const
 
 export const contract = defineContract({
   id: 'net',
@@ -312,6 +351,7 @@ export const contract = defineContract({
     create: { input: CreateRoomInputSchema, output: RoomInfoSchema },
     shareServer: { input: ShareServerInputSchema, output: RoomInfoSchema },
     join: { input: JoinRoomInputSchema, output: RoomInfoSchema },
+    previewInvite: { input: PreviewInviteInputSchema, output: PreviewInviteOutputSchema },
     leave: { input: z.void(), output: z.object({ ok: z.boolean() }) },
     status: { input: z.void(), output: RoomInfoSchema.nullable() },
     copyInvite: { input: z.void(), output: CopyInviteOutputSchema },
@@ -358,6 +398,7 @@ export const netContract = contract
 export interface LinkService {
   create(input: CreateRoomInput): Promise<RoomInfo>
   join(input: JoinRoomInput): Promise<RoomInfo>
+  previewInvite(input: PreviewInviteInput): PreviewInviteOutput
   leave(): Promise<{ ok: boolean }>
   status(): RoomInfo | null
   copyInvite(): Promise<CopyInviteOutput>

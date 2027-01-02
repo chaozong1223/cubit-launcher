@@ -48,6 +48,8 @@ export interface PublicIpResult {
   ip: string | null
   detail: string
   source: 'manual' | 'cli' | 'echo' | 'none'
+  /** EasyTier's `UDP Stun Type` row when the CLI answered (e.g. Unknown/FullCone). */
+  stunType?: string | null
 }
 
 /** Echo services, most reachable first on mainland networks. */
@@ -176,6 +178,7 @@ export async function probePublicIpv4(deps: ProbeDeps): Promise<PublicIpResult> 
         return {
           ip: picked,
           source: 'cli',
+          stunType: stunType ?? null,
           detail: isPublicIpv4(picked)
             ? '来自 EasyTier 的 STUN 结果'
             : `${picked} 不是公网地址（运营商 CGNAT？），跨网仍需中继或端口映射`,

@@ -109,4 +109,37 @@ describe('invite ticket', () => {
       issueTicket({ identity: room, endpoints, tunnel, now: 1_800_000_000 }),
     ).toThrowError(expect.objectContaining({ code: 'INTERNAL' }))
   })
+
+  it('round-trips an optional loaderVersion while old tickets without it stay valid', () => {
+    const withVersion = createRoomIdentity({
+      hostName: 'neo-host',
+      mcVersion: '1.21.1',
+      loader: 'neoforge',
+      loaderVersion: '21.1.268',
+      maxMembers: 4,
+    })
+    expect(withVersion.mc).toEqual({
+      version: '1.21.1',
+      loader: 'neoforge',
+      loaderVersion: '21.1.268',
+    })
+    const issued = issueTicket({
+      identity: withVersion,
+      endpoints: [{ kind: 'lan', host: '10.1.2.3', port: 25999 }],
+      tunnel,
+      now: 1_800_000_000,
+    })
+    const parsed = parseTicket(issued.ticket, { now: 1_800_000_100 })
+    expect(parsed.payload.mc.loaderVersion).toBe('21.1.268')
+
+    const legacyRoom = identity()
+    expect('loaderVersion' in legacyRoom.mc).toBe(false)
+    const legacyIssued = issueTicket({
+      identity: legacyRoom,
+      endpoints: [{ kind: 'lan', host: '10.1.2.3', port: 25999 }],
+      tunnel,
+      now: 1_800_000_000,
+    })
+    expect(parseTicket(legacyIssued.ticket, { now: 1_800_000_100 }).payload.mc.loaderVersion).toBeUndefined()
+  })
 })

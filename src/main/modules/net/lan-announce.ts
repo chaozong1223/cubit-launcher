@@ -28,6 +28,8 @@ export interface RoomAnnouncement {
   hostName: string
   mcVersion: string
   loader: string
+  /** Optional loader build; legacy announcements omit it. */
+  loaderVersion?: string | null
   maxMembers: number
 }
 
@@ -42,6 +44,7 @@ export function encodeRoomAnnouncement(announcement: RoomAnnouncement): string {
     hostName: announcement.hostName,
     mcVersion: announcement.mcVersion,
     loader: announcement.loader,
+    ...(announcement.loaderVersion ? { loaderVersion: announcement.loaderVersion } : {}),
     maxMembers: announcement.maxMembers,
   })
 }
@@ -64,6 +67,15 @@ export function parseRoomAnnouncement(raw: Buffer | string): RoomAnnouncement | 
   if (typeof record.hostName !== 'string' || record.hostName.length === 0 || record.hostName.length > 32) return null
   if (typeof record.mcVersion !== 'string' || record.mcVersion.length === 0 || record.mcVersion.length > 64) return null
   if (typeof record.loader !== 'string' || record.loader.length === 0 || record.loader.length > 32) return null
+  if (
+    record.loaderVersion !== undefined &&
+    record.loaderVersion !== null &&
+    (typeof record.loaderVersion !== 'string' ||
+      record.loaderVersion.length === 0 ||
+      record.loaderVersion.length > 64)
+  ) {
+    return null
+  }
   const maxMembers = Number(record.maxMembers)
   if (!Number.isInteger(maxMembers) || maxMembers < 2 || maxMembers > 8) return null
   return {
@@ -73,6 +85,7 @@ export function parseRoomAnnouncement(raw: Buffer | string): RoomAnnouncement | 
     hostName: record.hostName,
     mcVersion: record.mcVersion,
     loader: record.loader,
+    ...(typeof record.loaderVersion === 'string' ? { loaderVersion: record.loaderVersion } : {}),
     maxMembers,
   }
 }

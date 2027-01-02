@@ -84,4 +84,19 @@ describe('EasyTier argument builder', () => {
       '192.168.77.1:25565',
     ])
   })
+
+  it('adds --disable-p2p only when relay-only mode is requested', () => {
+    expect(buildHostArgs(base)).not.toContain('--disable-p2p')
+    expect(buildHostArgs({ ...base, forceRelay: true })).toContain('--disable-p2p')
+    const memberBase = {
+      networkName: 'mcl-abc123',
+      networkSecret: 'b'.repeat(64),
+      peer: 'tcp://10.1.2.3:11010',
+      rpcPort: 15889,
+      localControlPort: 50002,
+      controlPort: 25998,
+    }
+    expect(buildMemberArgs(memberBase)).not.toContain('--disable-p2p')
+    expect(buildMemberArgs({ ...memberBase, forceRelay: true })).toContain('--disable-p2p')
+  })
 })
