@@ -1066,6 +1066,7 @@ export class CatalogModuleService {
       this.curseForgeStoreOptions(),
     )
     const planId = randomUUID()
+    const hasMirror = Boolean(config.mirrorBase)
     const base: PackLinkPlan = {
       planId,
       provider: 'curseforge',
@@ -1078,7 +1079,7 @@ export class CatalogModuleService {
       fileName: null,
       fileSize: null,
       downloadHost: null,
-      requiresApiKey: true,
+      requiresApiKey: !hasMirror,
       apiKeyConfigured: Boolean(config.apiKey),
       mirrorConfigured: Boolean(config.mirrorBase),
       apiSourceHost: null,
@@ -1086,12 +1087,12 @@ export class CatalogModuleService {
       reason: null,
       warnings: [],
     }
-    if (!config.apiKey) {
+    if (!config.apiKey && !hasMirror) {
       const plan: PackLinkPlan = {
         ...base,
         reason: 'CATALOG.CF_KEY_MISSING',
         warnings: [
-          'CurseForge 导入需要自备 CurseForge API key：请到设置页填入后重试。key 只保存在本机主进程，仅作为请求头发送给 API 域名，不会写入日志、URL 或分享包。',
+          'CurseForge 导入需要自备 API Key，或配置 MCIM 镜像（https://mod.mcimirror.top/curseforge/v1，无需 Key）。请在设置页/导入窗口的 CurseForge 设置中配置后重试；Key 只保存在本机主进程，仅作为请求头发送给 API 域名，不会写入日志、URL 或分享包。',
         ],
       }
       this.linkPlans.set(planId, {

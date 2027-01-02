@@ -27,6 +27,9 @@ function providerLabel(provider: PackLinkPlan['provider']): string {
 
 type Mode = 'link' | 'local'
 
+/** MCIM: community CurseForge-compatible API mirror that needs no API key. */
+const MCIM_MIRROR_BASE = 'https://mod.mcimirror.top/curseforge/v1'
+
 /**
  * The main process reports a missing loader as a plain message:
  * "未找到整合包所需的 forge 14.23.5.2864 加载器（Minecraft 1.12.2）；…".
@@ -146,7 +149,7 @@ export function ImportPackDialog({
     info.code === 'MODS.CF_API_KEY_MISSING' && !info.detail.includes('CurseForge 设置')
       ? {
           ...info,
-          detail: `${info.detail}；请展开下方「CurseForge 设置」填写 API Key 后重新导入。`,
+          detail: `${info.detail}；请展开下方「CurseForge 设置」填写 API Key 或点「使用 MCIM 镜像（无需 Key）」后重新导入。`,
         }
       : info
 
@@ -334,13 +337,13 @@ export function ImportPackDialog({
     }
   }
 
-  const saveCurseForge = async () => {
+  const saveCurseForge = async (mirrorOverride?: string) => {
     setCfBusy(true)
     setCfMessage(null)
     setError(null)
     try {
       const key = cfKey.trim()
-      const mirror = cfMirror.trim()
+      const mirror = (mirrorOverride ?? cfMirror).trim()
       const patch: { apiKey?: string; mirrorBase?: string | null } = {}
       if (key) patch.apiKey = key
       if (mirror !== (cf?.mirrorBase ?? '')) patch.mirrorBase = mirror ? mirror : null
@@ -352,7 +355,10 @@ export function ImportPackDialog({
       setCf(next)
       setCfKey('')
       setCfMirror(next.mirrorBase ?? '')
-      setCfMessage(`已保存：${next.hasApiKey ? 'API Key 已配置' : '未配置 API Key'}${next.mirrorBase ? ` · 镜像 ${next.mirrorBase}` : ''}。重新解析链接后会使用新设置。`)
+      const keylessMirror = Boolean(next.mirrorBase && !next.hasApiKey)
+      setCfMessage(
+        `已保存：${next.hasApiKey ? 'API Key 已配置' : keylessMirror ? '镜像模式（无需 API Key）' : '未配置 API Key'}${next.mirrorBase ? ` · 镜像 ${next.mirrorBase}` : ''}。重新解析链接/重新导入后会使用新设置。`,
+      )
     } catch (cause) {
       setError(describeError(cause))
     } finally {
@@ -494,10 +500,11 @@ export function ImportPackDialog({
         )}
 
         <details className="import-pack__cf">
-          <summary><Icon name="settings" /> CurseForge 设置（导入 CurseForge 整合包需要 API Key）</summary>
+          <summary><Icon name="settings" /> CurseForge 设置（API Key 或 MCIM 镜像）</summary>
           <div className="import-pack__cf-body">
             <p>
-              CurseForge 整合包清单只含 projectID/fileID，必须用 CurseForge API Key 解析下载地址（可在 console.curseforge.com 免费申请）。
+              CurseForge 整合包清单只含 projectID/fileID，必须通过 CurseForge API 解析下载地址：
+              可填入自备 API Key（可在 console.curseforge.com 免费申请），或点下方按钮使用社区镜像 MCIM（mod.mcimirror.top，无需 Key，非官方服务）。
               Key 只作为 <code>x-api-key</code> 请求头发给 CurseForge API 主机，不会写入 URL、日志或分享包。
               {cf ? (cf.hasApiKey ? ' 当前已保存一个 Key。' : ' 当前未配置 Key。') : ''}
               {cf && !cf.secureStorageAvailable
@@ -516,16 +523,19 @@ export function ImportPackDialog({
                 autoComplete="off"
               />
             </Field>
-            <Field label="镜像 API 基址（可选）" hint="例如 https://…；留空使用官方 api.curseforge.com。">
+            <Field label="镜像 API 基址（可选）" hint="MCIM 填 https://mod.mcimirror.top/curseforge/v1（无需 Key）；留空使用官方 api.curseforge.com。">
               <Input
                 value={cfMirror}
                 onChange={(event) => setCfMirror(event.target.value)}
-                placeholder="https://api.curseforge.com"
+                placeholder={MCIM_MIRROR_BASE}
                 disabled={cfBusy}
               />
             </Field>
             <div className="import-pack__cf-actions">
               <Button size="sm" variant="secondary" icon="check" loading={cfBusy} onClick={() => void saveCurseForge()}>保存设置</Button>
+              <Button size="sm" variant="secondary" icon="download" loading={cfBusy} onClick={() => void saveCurseForge(MCIM_MIRROR_BASE)}>
+                使用 MCIM 镜像（无需 Key）
+              </Button>
               {cfMessage ? <span className="muted">{cfMessage}</span> : null}
             </div>
           </div>

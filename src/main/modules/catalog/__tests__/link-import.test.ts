@@ -372,6 +372,23 @@ describe('catalog link import — CurseForge', () => {
     await h.server.close()
   })
 
+  it('plans a CurseForge link with a keyless mirror configured', async () => {
+    const h = await setup({
+      cfConfig: { apiKey: null, mirrorBase: 'https://mod.mcimirror.top/curseforge/v1' },
+    })
+    const plan = await h.service.planLinkImport({
+      link: 'https://www.curseforge.com/minecraft/modpacks/atm9',
+    })
+    expect(plan).toMatchObject({
+      provider: 'curseforge',
+      requiresApiKey: false,
+      apiKeyConfigured: false,
+      mirrorConfigured: true,
+      canProceed: true,
+    })
+    await h.server.close()
+  })
+
   it('reports downloadUrl=null as a dedicated hint instead of guessing a URL', async () => {
     const h = await setup({
       cfConfig: { apiKey: 'user-key', mirrorBase: null },

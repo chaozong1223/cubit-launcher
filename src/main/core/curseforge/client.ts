@@ -178,6 +178,17 @@ export class CurseForgeClient {
     return Boolean(this.config.apiKey && this.config.apiKey.length > 0)
   }
 
+  /**
+   * A user-configured mirror (e.g. MCIM: https://mod.mcimirror.top/curseforge/v1)
+   * speaks the CurseForge v1 shape without requiring an API key. Official API
+   * access still always needs a key.
+   */
+  private keylessMirror(): string | null {
+    const mirror = this.config.mirrorBase
+    if (!mirror || mirror === this.officialBase) return null
+    return mirror
+  }
+
   private apiBases(): string[] {
     const bases = [this.officialBase]
     const mirror = this.config.mirrorBase
@@ -204,19 +215,21 @@ export class CurseForgeClient {
     query: Record<string, string> = {},
     signal?: AbortSignal,
   ): Promise<T> {
-    if (!this.hasApiKey) {
+    const mirrorOnly = !this.hasApiKey ? this.keylessMirror() : null
+    if (!this.hasApiKey && !mirrorOnly) {
       throw new AppError(
         'CATALOG.CF_KEY_MISSING',
-        'CurseForge 导入需要自备 CurseForge API key（仅保存在本机主进程）',
+        'CurseForge 导入需要 CurseForge API Key，或配置一个镜像 API（例如 MCIM，无需 Key）',
         {
           details: {
-            hint: '在设置中填入 CurseForge API key；它只会作为 x-api-key 请求头发送到 API 域名，不会写入 URL、日志或分享包。',
+            hint: '在导入整合包窗口的 CurseForge 设置填入 API Key，或点「使用 MCIM 镜像（无需 Key）」；Key 只会作为 x-api-key 请求头发送给 API 域名，不会写入 URL、日志或分享包。',
           },
         },
       )
     }
     const errors: string[] = []
-    for (const base of this.apiBases()) {
+    const bases = mirrorOnly ? [mirrorOnly] : this.apiBases()
+    for (const base of bases) {
       this.assertMirrorAllowed(base)
       const url = new URL(`${base.replace(/\/+$/, '')}${pathname}`)
       for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value)
@@ -226,7 +239,7 @@ export class CurseForgeClient {
         const response = await this.fetchImpl(url, {
           method: 'GET',
           headers: {
-            'x-api-key': this.config.apiKey as string,
+            ...(this.hasApiKey ? { 'x-api-key': this.config.apiKey as string } : {}),
             accept: 'application/json',
             'user-agent': this.userAgent,
           },

@@ -18,6 +18,7 @@ import {
   type CurseForgeCipher,
 } from '../curseforge/settings'
 import { startServer, type TestServer } from '../../modules/catalog/__tests__/support/harness'
+import { createCurseForgeResolver } from '../../modules/mods/modpack'
 
 const cleanup: string[] = []
 afterEach(() => {
@@ -436,6 +437,23 @@ describe('CurseForge client', () => {
     await server.close()
   })
 
+  it('uses a configured mirror without an API key and never sends x-api-key', async () => {
+    const { server, client } = await withClient({
+      apiKey: null,
+      settings: (s) => ({
+        officialBase: `${s.baseUrl}/v1`,
+        mirrorBase: `${s.baseUrl}/mirror`,
+      }),
+    })
+    server.json('/mirror/mods/search', { data: [project()] })
+    const found = await client.searchModpacks('atm9')
+    expect(found?.slug).toBe('atm9')
+    expect(server.count('/mirror/mods/search')).toBe(1)
+    expect(server.count('/v1/mods/search')).toBe(0)
+    expect(server.requests[0]?.headers['x-api-key']).toBeUndefined()
+    await server.close()
+  })
+
   it('keeps downloadUrl null (distribution disabled) and parses hashes', async () => {
     const { server, client } = await withClient()
     server.json('/v1/mods/123/files/456', { data: file(456, { downloadUrl: null }) })
@@ -506,5 +524,67 @@ describe('CurseForge client', () => {
     await expect(unreachable.searchModpacks('atm9')).rejects.toMatchObject({
       code: 'CATALOG.CF_UNAVAILABLE',
     })
+  })
+})
+
+describe('createCurseForgeResolver — keyless mirror', () => {
+  it('resolves a manifest entry through a keyless mirror without sending x-api-key', async () => {
+    const root = dataRoot()
+    await saveCurseForgeConfig(
+      root,
+      { apiKey: null, mirrorBase: 'https://mod.mcimirror.top/curseforge/v1' },
+      { restrictAcl: null, env: {} },
+    )
+    const calls: Array<{ url: string; headers: Record<string, string> }> = []
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(input), headers: { ...(init?.headers as Record<string, string>) } })
+      return new Response(
+        JSON.stringify({
+          data: {
+            id: 8636795,
+            modId: 1420447,
+            displayName: 'Reliable Remover Forge 1.20.1 - 3.0.0',
+            fileName: 'reliable_remover-forge-1.20.1-3.0.0.jar',
+            releaseType: 1,
+            fileDate: '2026-01-01T00:00:00Z',
+            fileLength: 111084,
+            downloadUrl:
+              'https://edge.forgecdn.net/files/8636/795/reliable_remover-forge-1.20.1-3.0.0.jar',
+            gameVersions: ['1.20.1', 'Forge'],
+            hashes: [{ value: 'de1955ff4f23e0fab2817e4bb8ff5cb6d5c6f573', algo: 1 }],
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as typeof fetch
+    const resolver = createCurseForgeResolver({ dataRoot: root, fetchImpl })
+    const resolved = await resolver(1420447, 8636795)
+    expect(resolved).toEqual({
+      fileName: 'reliable_remover-forge-1.20.1-3.0.0.jar',
+      downloadUrl:
+        'https://edge.forgecdn.net/files/8636/795/reliable_remover-forge-1.20.1-3.0.0.jar',
+      hashes: { sha1: 'de1955ff4f23e0fab2817e4bb8ff5cb6d5c6f573' },
+      fileSize: 111084,
+    })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.url).toBe(
+      'https://mod.mcimirror.top/curseforge/v1/mods/1420447/files/8636795',
+    )
+    expect(calls[0]?.headers['x-api-key']).toBeUndefined()
+  })
+
+  it('still rejects resolver calls when neither key nor mirror is configured', async () => {
+    const root = dataRoot()
+    const previous = process.env.MCL_CF_API_KEY
+    delete process.env.MCL_CF_API_KEY
+    try {
+      const resolver = createCurseForgeResolver({ dataRoot: root })
+      await expect(resolver(1420447, 8636795)).rejects.toMatchObject({
+        code: 'MODS.CF_API_KEY_MISSING',
+      })
+    } finally {
+      if (previous === undefined) delete process.env.MCL_CF_API_KEY
+      else process.env.MCL_CF_API_KEY = previous
+    }
   })
 })

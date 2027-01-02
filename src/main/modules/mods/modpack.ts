@@ -562,13 +562,13 @@ export function createCurseForgeResolver(
             : {}),
         })
       : { apiKey: process.env.MCL_CF_API_KEY ?? null, mirrorBase: null }
-    if (!config.apiKey) {
+    if (!config.apiKey && !config.mirrorBase) {
       throw new AppError(
         'MODS.CF_API_KEY_MISSING',
-        '导入 CurseForge 整合包需要自备 CurseForge API key（仅保存在本机主进程）',
+        '导入 CurseForge 整合包需要 CurseForge API Key，或配置 MCIM 镜像（无需 Key）',
         {
           details: {
-            hint: '在设置页填入自备 CurseForge key 后重试；overrides 仍会解压，但 manifest 中的文件无法解析下载地址。',
+            hint: '在导入整合包窗口的 CurseForge 设置填入自备 API Key，或点「使用 MCIM 镜像（无需 Key）」后重新导入。',
           },
         },
       )

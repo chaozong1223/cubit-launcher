@@ -344,7 +344,7 @@ export function GlobalDropZone() {
       const cancelled = cause instanceof BackendError && cause.code === 'JOB.CANCELLED'
       const info = describeError(cause)
       const hint = info.code === 'MODS.CF_API_KEY_MISSING'
-        ? `${info.detail}；请打开「导入整合包」对话框，展开「CurseForge 设置」填写 API Key 后再导入。`
+        ? `${info.detail}；请打开「导入整合包」对话框，展开「CurseForge 设置」填写 API Key 或点「使用 MCIM 镜像（无需 Key）」后再导入。`
         : info.detail
       setFeedback(cancelled
         ? {
