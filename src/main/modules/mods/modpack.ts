@@ -663,8 +663,7 @@ export async function downloadCurseForgeFiles(
       if (error instanceof JobCancelledError) throw error
       if (
         error instanceof AppError &&
-        (error.code === 'MODS.CF_API_KEY_MISSING' ||
-          error.code === 'MODS.CF_FILE_NOT_FOUND' ||
+        (error.code === 'MODS.CF_FILE_NOT_FOUND' ||
           error.code === 'MODS.CF_DISTRIBUTION_DISABLED')
       ) {
         warnings.push(`${error.message}；已跳过 ${label}，overrides 仍会解压`)

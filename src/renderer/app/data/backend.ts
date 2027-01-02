@@ -241,6 +241,7 @@ const ERROR_COPY: Record<string, string> = {
   'NET.OFFLINE': '网络不可用，请检查连接或代理',
   'NET.HTTP_5XX': '服务器暂时不可用',
   'MODS.INCOMPATIBLE': '模组依赖不兼容',
+  'MODS.CF_API_KEY_MISSING': '导入 CurseForge 整合包需要 API Key',
   'MODS.I18N_PROVIDER_UNAVAILABLE': '翻译服务暂时不可用',
   'MODS.I18N_AUTH_FAILED': '翻译服务认证失败（请检查 API Key）',
   'MODS.I18N_RATE_LIMITED': '翻译服务限流或额度不足',

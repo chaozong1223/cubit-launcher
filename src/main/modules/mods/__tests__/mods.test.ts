@@ -687,7 +687,7 @@ describe('modpack import/export', () => {
     expect(fs.existsSync(path.join(importedDir, 'config', 'kept.json'))).toBe(true)
   })
 
-  it('keeps overrides and reports missing CurseForge API credentials honestly', async () => {
+  it('fails without leaving a broken instance when CurseForge API credentials are missing', async () => {
     const fixture = createFixture()
     const manifest = {
       minecraft: { version: '1.20.1', modLoaders: [{ id: 'forge-47.2.0', primary: true }] },
@@ -712,15 +712,15 @@ describe('modpack import/export', () => {
       now: () => 1_700_000_000_000,
     })
     const { outcome } = await runImport(service, { filePath: pack })
-    expect(outcome.ok).toBe(true)
-    const result = outcome.result!
-    expect(result.downloaded).toBe(0)
-    expect(result.skipped).toBe(1)
-    expect(result.warnings.some((warning) => warning.includes('API key'))).toBe(true)
-    const importedDir = path.join(fixture.mcRoot, 'versions', result.dirName)
-    expect(fs.readFileSync(path.join(importedDir, 'config', 'kept.json'), 'utf8')).toBe(
-      '{"kept":true}',
-    )
+    expect(outcome.ok).toBe(false)
+    expect(outcome.state).toBe('failed')
+    expect(outcome.error?.code).toBe('MODS.CF_API_KEY_MISSING')
+    // No half-populated instance (only overrides, no mods) must be left behind.
+    const versions = path.join(fixture.mcRoot, 'versions')
+    expect(fs.existsSync(path.join(versions, 'No Key Pack'))).toBe(false)
+    expect(
+      fs.readdirSync(versions).some((name) => fs.existsSync(path.join(versions, name, 'config', 'kept.json'))),
+    ).toBe(false)
   })
 
   it('rejects archive paths that escape the instance and cleans the partial instance', async () => {

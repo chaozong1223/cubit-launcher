@@ -301,6 +301,13 @@ export function GlobalDropZone() {
       if (!result) {
         throw new BackendError('PACK.IMPORT_FAILED', '整合包导入没有返回结果', false)
       }
+      const resultWarnings = result.warnings ?? []
+      if (resultWarnings.length > 0) {
+        warnings.push(...resultWarnings.slice(0, 3))
+        if (resultWarnings.length > 3) {
+          warnings.push(`其余 ${resultWarnings.length - 3} 条警告可在「导入整合包」对话框或实例详情查看`)
+        }
+      }
       instances.reload()
       localStorage.setItem('mcl.global.instanceId', result.instanceId)
       window.dispatchEvent(new CustomEvent('mcl:select-instance', { detail: { id: result.instanceId } }))
@@ -317,7 +324,9 @@ export function GlobalDropZone() {
       const evidence = detection?.evidence.join('；') ?? '扩展名/清单识别为整合包'
       setFeedback({
         tone: warnings.length > 0 ? 'warning' : 'success',
-        title: `整合包已导入：${result.name}`,
+        title: resultWarnings.length > 0
+          ? `整合包已导入，但有 ${resultWarnings.length} 条警告（文件 ${result.downloaded} 新 / ${result.skipped} 跳过）：${result.name}`
+          : `整合包已导入：${result.name}`,
         detail: `${result.format} · MC ${result.mcVersion ?? '未知'} · ${result.loader.type}${result.loader.version ? ` ${result.loader.version}` : ''} · 文件 ${result.downloaded} 新 / ${result.skipped} 跳过 · ${evidence}${warnings.length ? `。${warnings.join('；')}` : ''}`,
         action: {
           label: '去主页启动',
@@ -333,6 +342,10 @@ export function GlobalDropZone() {
       })
     } catch (cause) {
       const cancelled = cause instanceof BackendError && cause.code === 'JOB.CANCELLED'
+      const info = describeError(cause)
+      const hint = info.code === 'MODS.CF_API_KEY_MISSING'
+        ? `${info.detail}；请打开「导入整合包」对话框，展开「CurseForge 设置」填写 API Key 后再导入。`
+        : info.detail
       setFeedback(cancelled
         ? {
             tone: 'warning',
@@ -343,7 +356,7 @@ export function GlobalDropZone() {
         : {
             tone: 'error',
             title: '整合包安装失败',
-            detail: describeError(cause).detail,
+            detail: hint,
             action: { label: '查看实例页', to: '/instances' },
           })
     } finally {

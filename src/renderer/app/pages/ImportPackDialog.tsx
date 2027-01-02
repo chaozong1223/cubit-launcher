@@ -86,6 +86,8 @@ export function ImportPackDialog({
   const [cfMirror, setCfMirror] = useState('')
   const [cfBusy, setCfBusy] = useState(false)
   const [cfMessage, setCfMessage] = useState<string | null>(null)
+  const [importWarnings, setImportWarnings] = useState<string[]>([])
+  const [importedInstance, setImportedInstance] = useState<{ instanceId: string; name: string } | null>(null)
 
   const running = starting || picking || jobId !== null || linkJobId !== null
   const canCancel = (jobId !== null || linkJobId !== null) && !cancelling
@@ -134,9 +136,19 @@ export function ImportPackDialog({
     setNotice(null)
     setLink('')
     setPicking(false)
+    setImportWarnings([])
+    setImportedInstance(null)
   }, [open])
 
   if (!open) return null
+
+  const withCurseForgeHint = (info: UiErrorInfo): UiErrorInfo =>
+    info.code === 'MODS.CF_API_KEY_MISSING' && !info.detail.includes('CurseForge 设置')
+      ? {
+          ...info,
+          detail: `${info.detail}；请展开下方「CurseForge 设置」填写 API Key 后重新导入。`,
+        }
+      : info
 
   const parseLink = async () => {
     const value = link.trim()
@@ -164,6 +176,8 @@ export function ImportPackDialog({
     setJobId(id)
     setJobProgress(null)
     setNotice(startedNotice)
+    setImportWarnings([])
+    setImportedInstance(null)
     const finished = await waitForJob<ModpackImportFinished>({
       jobId: id,
       subscribe: backend.mods.subscribeImportFinished,
@@ -177,6 +191,14 @@ export function ImportPackDialog({
     assertJobSucceeded(finished, '整合包导入失败')
     const result = finished.result
     if (!result) throw new BackendError('PACK.IMPORT_FAILED', '整合包导入没有返回结果', false)
+    if (result.warnings.length > 0) {
+      setImportWarnings(result.warnings)
+      setImportedInstance({ instanceId: result.instanceId, name: result.name })
+      setNotice(
+        `已写入实例「${result.name}」，但有 ${result.warnings.length} 条警告：部分文件未写入（${result.downloaded} 新 / ${result.skipped} 跳过）。请查看下方警告后重新导入或补齐。`,
+      )
+      return
+    }
     onImported(result.instanceId, result.name)
   }
 
@@ -187,6 +209,8 @@ export function ImportPackDialog({
     setNotice(null)
     setJobProgress(null)
     setLinkProgress(null)
+    setImportWarnings([])
+    setImportedInstance(null)
     try {
       const started = await backend.catalog.startLinkImport(plan.planId)
       setLinkJobId(started.jobId)
@@ -207,7 +231,7 @@ export function ImportPackDialog({
       await awaitImportJob(result.import.jobId, `已下载 ${formatBytes(result.downloadBytes)}，开始导入整合包…`)
     } catch (cause) {
       setLinkJobId(null)
-      setError(describeError(cause))
+      setError(withCurseForgeHint(describeError(cause)))
     } finally {
       setStarting(false)
     }
@@ -220,6 +244,8 @@ export function ImportPackDialog({
     setNotice(null)
     setLinkProgress(null)
     setJobProgress(null)
+    setImportWarnings([])
+    setImportedInstance(null)
     let chosenPath = ''
     try {
       const picked = await backend.system.pickFiles({
@@ -240,7 +266,7 @@ export function ImportPackDialog({
         setMissingLoader({ ...missing, packPath: chosenPath })
         setError(null)
       } else {
-        setError(info)
+        setError(withCurseForgeHint(info))
       }
     } finally {
       setPicking(false)
@@ -455,42 +481,6 @@ export function ImportPackDialog({
               </div>
             ) : null}
 
-            <details className="import-pack__cf">
-              <summary><Icon name="settings" /> CurseForge 设置（可选）</summary>
-              <div className="import-pack__cf-body">
-                <p>
-                  Key 只作为 <code>x-api-key</code> 请求头发给 CurseForge API 主机，不会写入 URL、日志或分享包。
-                  {cf ? (cf.hasApiKey ? ' 当前已保存一个 Key。' : ' 当前未配置 Key。') : ''}
-                  {cf && !cf.secureStorageAvailable
-                    ? ' 本机没有可用的安全存储（safeStorage），Key 只保留在本次会话，重启后需重新填写。'
-                    : cf?.hasApiKey && !cf.persisted
-                      ? ' 当前 Key 未加密持久化，重启后需重新填写。'
-                      : ''}
-                </p>
-                <Field label="API Key" hint="留空保持不变；不会回显已保存的 Key。">
-                  <Input
-                    type="password"
-                    value={cfKey}
-                    onChange={(event) => setCfKey(event.target.value)}
-                    placeholder={cf?.hasApiKey ? '已保存，留空保持不变' : '粘贴 CurseForge API Key'}
-                    disabled={cfBusy}
-                    autoComplete="off"
-                  />
-                </Field>
-                <Field label="镜像 API 基址（可选）" hint="例如 https://…；留空使用官方 api.curseforge.com。">
-                  <Input
-                    value={cfMirror}
-                    onChange={(event) => setCfMirror(event.target.value)}
-                    placeholder="https://api.curseforge.com"
-                    disabled={cfBusy}
-                  />
-                </Field>
-                <div className="import-pack__cf-actions">
-                  <Button size="sm" variant="secondary" icon="check" loading={cfBusy} onClick={() => void saveCurseForge()}>保存设置</Button>
-                  {cfMessage ? <span className="muted">{cfMessage}</span> : null}
-                </div>
-              </div>
-            </details>
           </>
         ) : (
           <div className="import-pack__local">
@@ -502,6 +492,69 @@ export function ImportPackDialog({
             <Button variant="secondary" icon="folder" loading={picking} disabled={running} onClick={() => void pickLocal()}>选择文件…</Button>
           </div>
         )}
+
+        <details className="import-pack__cf">
+          <summary><Icon name="settings" /> CurseForge 设置（导入 CurseForge 整合包需要 API Key）</summary>
+          <div className="import-pack__cf-body">
+            <p>
+              CurseForge 整合包清单只含 projectID/fileID，必须用 CurseForge API Key 解析下载地址（可在 console.curseforge.com 免费申请）。
+              Key 只作为 <code>x-api-key</code> 请求头发给 CurseForge API 主机，不会写入 URL、日志或分享包。
+              {cf ? (cf.hasApiKey ? ' 当前已保存一个 Key。' : ' 当前未配置 Key。') : ''}
+              {cf && !cf.secureStorageAvailable
+                ? ' 本机没有可用的安全存储（safeStorage），Key 只保留在本次会话，重启后需重新填写。'
+                : cf?.hasApiKey && !cf.persisted
+                  ? ' 当前 Key 未加密持久化，重启后需重新填写。'
+                  : ''}
+            </p>
+            <Field label="API Key" hint="留空保持不变；不会回显已保存的 Key。">
+              <Input
+                type="password"
+                value={cfKey}
+                onChange={(event) => setCfKey(event.target.value)}
+                placeholder={cf?.hasApiKey ? '已保存，留空保持不变' : '粘贴 CurseForge API Key'}
+                disabled={cfBusy}
+                autoComplete="off"
+              />
+            </Field>
+            <Field label="镜像 API 基址（可选）" hint="例如 https://…；留空使用官方 api.curseforge.com。">
+              <Input
+                value={cfMirror}
+                onChange={(event) => setCfMirror(event.target.value)}
+                placeholder="https://api.curseforge.com"
+                disabled={cfBusy}
+              />
+            </Field>
+            <div className="import-pack__cf-actions">
+              <Button size="sm" variant="secondary" icon="check" loading={cfBusy} onClick={() => void saveCurseForge()}>保存设置</Button>
+              {cfMessage ? <span className="muted">{cfMessage}</span> : null}
+            </div>
+          </div>
+        </details>
+
+        {importWarnings.length > 0 ? (
+          <Banner
+            tone="warning"
+            title={`导入完成，但有 ${importWarnings.length} 条警告`}
+            actions={importedInstance ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => onImported(importedInstance.instanceId, importedInstance.name)}
+              >
+                打开实例
+              </Button>
+            ) : undefined}
+          >
+            <div className="import-pack__warnings">
+              {Array.from(new Set(importWarnings)).slice(0, 8).map((warning) => (
+                <div key={warning}>{warning}</div>
+              ))}
+              {new Set(importWarnings).size > 8 ? (
+                <div>……还有 {new Set(importWarnings).size - 8} 条，详见实例模组页/依赖分析</div>
+              ) : null}
+            </div>
+          </Banner>
+        ) : null}
 
         {running || notice || jobProgress || linkProgress ? (
           <div className="import-pack__progress" role="status" aria-live="polite">
