@@ -979,8 +979,17 @@ export function HomePage() {
   }, [instances.data, selectedId])
 
   useEffect(() => {
-    if (selected) localStorage.setItem('mcl.global.instanceId', selected.id)
-  }, [selected?.id])
+    // Only an explicit row selection is remembered. The fallback (first
+    // instance in the list) is used for the hero/launch target but must not
+    // turn back into a highlighted row after the user clicked blank space.
+    if (selectedId) localStorage.setItem('mcl.global.instanceId', selectedId)
+    else localStorage.removeItem('mcl.global.instanceId')
+  }, [selectedId])
+
+  const deselectInstance = () => {
+    setSelectedId(null)
+    setRowMenuId(null)
+  }
 
   useEffect(() => {
     const refresh = () => instances.reload()
@@ -1531,7 +1540,13 @@ export function HomePage() {
           ) : null}
           {instances.status === 'ready' && instances.data ? (
             listedInstances.length > 0 ? (
-              <div className="instance-list" ref={listRef}>
+              <div
+                className="instance-list"
+                ref={listRef}
+                onClick={(event) => {
+                  if (event.target === event.currentTarget) deselectInstance()
+                }}
+              >
                 {shownInstances.map((instance) => {
                   const fullIndex = listedInstances.findIndex((item) => item.id === instance.id)
                   const canMoveUp = fullIndex > 0
@@ -1540,7 +1555,7 @@ export function HomePage() {
                     return (
                       <div
                         key={instance.id}
-                        className={`instance-row instance-row--placeholder${selected?.id === instance.id ? ' is-current' : ''}`}
+                        className={`instance-row instance-row--placeholder${selectedId === instance.id ? ' is-current' : ''}`}
                         data-drag-placeholder={instance.id}
                         style={{ height: dragUi.height }}
                         aria-hidden="true"
@@ -1549,12 +1564,16 @@ export function HomePage() {
                   }
                   return (
                   <div
-                    className={selected?.id === instance.id ? 'instance-row is-current' : 'instance-row'}
+                    className={selectedId === instance.id ? 'instance-row is-current' : 'instance-row'}
                     key={instance.id}
                     data-instance-id={instance.id}
-                    onPointerDown={(event) => {
-                      if (event.button !== 0 || event.target !== event.currentTarget) return
-                      beginPointerDrag(event, instance, event.currentTarget)
+                    onClick={(event) => {
+                      // Blank space inside the row clears the selection. The
+                      // name button, drag handle, menu and delete button keep
+                      // their own behaviour.
+                      const target = event.target as HTMLElement | null
+                      if (target?.closest('button, a, .instance-row__handle, .instance-row__menu')) return
+                      deselectInstance()
                     }}
                   >
                     <span
@@ -1584,15 +1603,19 @@ export function HomePage() {
                           {instance.loader.type !== 'vanilla' ? `, ${instance.loader.type}${instance.loader.version ? ` ${instance.loader.version}` : ''}` : ''}
                         </span>
                       </span>
-                      <span className="instance-row__meta">
-                        <InstanceStateBadge state={instance.state} />
-                        <Tag>{instance.isolation === 'isolated' ? '隔离' : '共用'}</Tag>
-                        <span className="instance-row__stat">Java {instance.javaMajor ?? '—'}</span>
-                        <span className="instance-row__stat">
-                          {instance.lastPlayedAt ? new Date(instance.lastPlayedAt).toLocaleDateString('zh-CN') : '尚未游玩'}
-                        </span>
-                      </span>
                     </button>
+                    {/* Blank space between the name and the meta chips: keep it
+                        inert so clicking empty row area does not switch the
+                        selected instance. */}
+                    <span className="instance-row__fill" aria-hidden="true" />
+                    <span className="instance-row__meta">
+                      <InstanceStateBadge state={instance.state} />
+                      <Tag>{instance.isolation === 'isolated' ? '隔离' : '共用'}</Tag>
+                      <span className="instance-row__stat">Java {instance.javaMajor ?? '—'}</span>
+                      <span className="instance-row__stat">
+                        {instance.lastPlayedAt ? new Date(instance.lastPlayedAt).toLocaleDateString('zh-CN') : '尚未游玩'}
+                      </span>
+                    </span>
                     <div className="instance-row__menu">
                       <Button
                         size="xs"

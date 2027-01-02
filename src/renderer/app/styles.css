@@ -1571,8 +1571,9 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
+  max-width: min(58%, 460px);
   padding: 6px 8px;
   border: 0;
   border-radius: 8px;
@@ -1582,6 +1583,7 @@
   text-align: left;
   cursor: pointer;
 }
+.instance-row__fill { flex: 1 1 auto; min-width: 8px; align-self: stretch; }
 .instance-row:hover { background: var(--surface-2); }
 .instance-row.is-current { background: var(--accent-subtle); }
 /* Floating clone that follows the pointer while a row is being dragged. */
@@ -1653,7 +1655,7 @@
   color: var(--text-2);
 }
 .instance-row__icon .ico { width: 18px; height: 18px; }
-.instance-row__main { flex: 1; min-width: 0; }
+.instance-row__main { flex: 0 1 auto; min-width: 0; }
 .instance-row__name {
   display: block;
   overflow: hidden;
