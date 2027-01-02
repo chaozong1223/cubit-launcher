@@ -614,7 +614,7 @@ export function GlobalDropZone() {
       {dragging ? (
         <div className="global-drop-mini" aria-hidden="true">
           <SvgIcon name="upload" />
-          <span>松手导入{target ? ` · ${target.name}` : ' · 需要先选实例'}</span>
+          <span>松手导入</span>
         </div>
       ) : null}
 

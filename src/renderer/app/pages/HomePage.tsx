@@ -1002,8 +1002,8 @@ export function HomePage() {
   }
 
   // Clicking blank space anywhere on the page clears the explicit instance
-  // selection. Buttons, links, form controls, menus, dialogs, the row pick
-  // button and the drag handle keep their own click behaviour.
+  // selection. Buttons, links, form controls, menus, dialogs and instance
+  // rows (which select their own instance) keep their own click behaviour.
   useEffect(() => {
     if (!selectedId) return
     const onDocumentClick = (event: MouseEvent) => {
@@ -1011,7 +1011,7 @@ export function HomePage() {
       if (!target) return
       if (
         target.closest(
-          'button, a, input, select, textarea, label, summary, [role="button"], [role="menuitem"], [role="dialog"], .instance-row__handle, .instance-row__menu',
+          'button, a, input, select, textarea, label, summary, [role="button"], [role="menuitem"], [role="dialog"], .instance-row, .instance-row__handle, .instance-row__menu',
         )
       ) {
         return
@@ -1600,15 +1600,16 @@ export function HomePage() {
                   <div
                     className={selectedId === instance.id ? 'instance-row is-current' : 'instance-row'}
                     key={instance.id}
-                    data-instance-id={instance.id}
-                    onClick={(event) => {
-                      // Blank space inside the row clears the selection. The
-                      // name button, drag handle, menu and delete button keep
-                      // their own behaviour.
-                      const target = event.target as HTMLElement | null
-                      if (target?.closest('button, a, .instance-row__handle, .instance-row__menu')) return
-                      deselectInstance()
-                    }}
+                        data-instance-id={instance.id}
+                        onClick={(event) => {
+                          // Clicking anywhere in the row (including blank space)
+                          // selects this instance. The drag handle, menu and
+                          // action buttons keep their own click behaviour.
+                          const target = event.target as HTMLElement | null
+                          if (target?.closest('button, a, .instance-row__handle, .instance-row__menu')) return
+                          setSelectedId(instance.id)
+                          setRowMenuId(null)
+                        }}
                   >
                     <span
                       className="instance-row__handle"
