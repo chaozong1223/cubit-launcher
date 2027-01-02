@@ -51,6 +51,12 @@ import type {
 import type {
   BatchOperationResult,
   InstallLocalFileResult,
+  I18nCheckResult,
+  I18nFinished,
+  I18nProgress,
+  I18nSettings,
+  I18nSettingsPatch,
+  I18nStatus,
   ModKind,
   ModScanResult,
   ModpackExportResult,
@@ -235,6 +241,15 @@ const ERROR_COPY: Record<string, string> = {
   'NET.OFFLINE': '网络不可用，请检查连接或代理',
   'NET.HTTP_5XX': '服务器暂时不可用',
   'MODS.INCOMPATIBLE': '模组依赖不兼容',
+  'MODS.I18N_PROVIDER_UNAVAILABLE': '翻译服务暂时不可用',
+  'MODS.I18N_AUTH_FAILED': '翻译服务认证失败（请检查 API Key）',
+  'MODS.I18N_RATE_LIMITED': '翻译服务限流或额度不足',
+  'MODS.I18N_MODEL_MISSING': '本地翻译模型不存在',
+  'MODS.I18N_CONFIG_INVALID': '翻译服务配置无效',
+  'MODS.I18N_BUSY': '该实例已有一个自动汉化任务在运行',
+  'MODS.I18N_INSTANCE_RUNNING': '实例正在运行，请先关闭游戏',
+  'MODS.I18N_PACK_FORMAT': '无法为该游戏版本生成资源包',
+  'MODS.I18N_FAILED': '自动汉化失败',
   'FS.NO_SPACE': '磁盘空间不足',
   'INSTANCE.RUNNING': '实例正在运行，不能删除',
   'INSTANCE.DELETE_FAILED': '删除实例失败',
@@ -493,6 +508,14 @@ const CH = {
   modsImportResult: channelOf('mods', 'importResult'),
   modsExportModpack: channelOf('mods', 'exportModpack'),
   modsOpenFolder: channelOf('mods', 'openFolder'),
+  modsI18nSettings: channelOf('mods', 'i18nSettings'),
+  modsI18nUpdateSettings: channelOf('mods', 'i18nUpdateSettings'),
+  modsI18nStatus: channelOf('mods', 'i18nStatus'),
+  modsI18nCheck: channelOf('mods', 'i18nCheck'),
+  modsI18nStart: channelOf('mods', 'i18nStart'),
+  modsI18nCancel: channelOf('mods', 'i18nCancel'),
+  modsI18nClearCache: channelOf('mods', 'i18nClearCache'),
+  modsI18nRemovePack: channelOf('mods', 'i18nRemovePack'),
   catalogSearch: channelOf('catalog', 'search'),
   catalogProject: channelOf('catalog', 'project'),
   catalogVersions: channelOf('catalog', 'versions'),
@@ -820,9 +843,21 @@ export interface Backend {
     importResult(jobId: string): Promise<ModpackImportFinished | null>
     exportModpack(instanceId: string, outPath?: string): Promise<ModpackExportResult>
     openFolder(instanceId: string, kind: ModKind): Promise<{ path: string }>
+    i18nSettings(): Promise<I18nSettings>
+    i18nUpdateSettings(input: I18nSettingsPatch): Promise<I18nSettings>
+    i18nStatus(instanceId: string): Promise<I18nStatus>
+    i18nCheck(instanceId: string): Promise<I18nCheckResult>
+    i18nStart(instanceId: string): Promise<{ jobId: string; instanceId: string }>
+    i18nCancel(jobId: string): Promise<{ cancelled: boolean }>
+    i18nClearCache(): Promise<{ cleared: number }>
+    i18nRemovePack(
+      instanceId: string,
+    ): Promise<{ ok: boolean; restoredLanguage: string | null; changed: boolean }>
     subscribeChanged(callback: () => void): () => void
     subscribeImportProgress(callback: (event: ModpackImportProgress) => void): () => void
     subscribeImportFinished(callback: (event: ModpackImportFinished) => void): () => void
+    subscribeI18nProgress(callback: (event: I18nProgress) => void): () => void
+    subscribeI18nFinished(callback: (event: I18nFinished) => void): () => void
   }
   catalog: {
     search(input: CatalogSearchInput): Promise<CatalogSearchResult>
@@ -1183,7 +1218,28 @@ export const ipcBackend: Backend = {
       invoke<ModpackExportResult>('导出整合。', CH.modsExportModpack, { instanceId, ...(outPath ? { outPath } : {}) }),
     openFolder: (instanceId, kind) =>
       invoke<{ path: string }>('打开模组目录', CH.modsOpenFolder, { instanceId, kind }),
+    i18nSettings: () => invoke<I18nSettings>('自动汉化设置', CH.modsI18nSettings),
+    i18nUpdateSettings: (input) =>
+      invoke<I18nSettings>('保存自动汉化设置', CH.modsI18nUpdateSettings, input),
+    i18nStatus: (instanceId) =>
+      invoke<I18nStatus>('自动汉化状态', CH.modsI18nStatus, { instanceId }),
+    i18nCheck: (instanceId) =>
+      invoke<I18nCheckResult>('检查自动汉化覆盖情况', CH.modsI18nCheck, { instanceId }),
+    i18nStart: (instanceId) =>
+      invoke<{ jobId: string; instanceId: string }>('一键自动汉化', CH.modsI18nStart, { instanceId }),
+    i18nCancel: (jobId) =>
+      invoke<{ cancelled: boolean }>('取消自动汉化', CH.modsI18nCancel, { jobId }),
+    i18nClearCache: () =>
+      invoke<{ cleared: number }>('清除翻译缓存', CH.modsI18nClearCache),
+    i18nRemovePack: (instanceId) =>
+      invoke<{ ok: boolean; restoredLanguage: string | null; changed: boolean }>(
+        '恢复原语言并移除自动汉化资源包',
+        CH.modsI18nRemovePack,
+        { instanceId },
+      ),
     subscribeChanged: (callback) => on('mc:mods:evt:changed', callback),
+    subscribeI18nProgress: (callback) => on('mc:mods:evt:i18nProgress', callback),
+    subscribeI18nFinished: (callback) => on('mc:mods:evt:i18nFinished', callback),
   },
   catalog: {
     search: (input) => invoke<CatalogSearchResult>('资源库搜。', CH.catalogSearch, input),

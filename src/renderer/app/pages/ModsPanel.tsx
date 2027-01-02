@@ -17,6 +17,7 @@ import {
   Tag,
 } from '../ui'
 import { Icon } from '../icons'
+import { ModsI18nPanel } from './ModsI18nPanel'
 
 const KIND_META: Record<ModKind, { title: string; folder: string; filterName: string; extensions: string[]; hint: string }> = {
   mods: { title: '模组', folder: 'mods', filterName: 'Minecraft 模组', extensions: ['jar'], hint: '拖入 .jar 安装到当前实例；不会影响其它实例。' },
@@ -52,11 +53,13 @@ export function ModsPanel({ instanceId, kind }: { instanceId: string; kind: ModK
   const [notice, setNotice] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
   const [importing, setImporting] = useState(false)
+  const [i18nOpen, setI18nOpen] = useState(false)
 
   useEffect(() => {
     setSelected(new Set())
     setError(null)
     setNotice(null)
+    setI18nOpen(false)
   }, [instanceId, kind])
 
   useEffect(() => {
@@ -250,11 +253,23 @@ export function ModsPanel({ instanceId, kind }: { instanceId: string; kind: ModK
           <button className={`chip${filter === 'disabled' ? ' is-active' : ''}`} type="button" onClick={() => setFilter('disabled')}>已禁用 {files?.disabled.length ?? 0}</button>
         </div>
         <div className="toolbar__spacer" />
+        {kind === 'mods' ? (
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={i18nOpen ? 'chevron-down' : 'chevron-right'}
+            onClick={() => setI18nOpen((value) => !value)}
+          >
+            自动汉化
+          </Button>
+        ) : null}
         <Button size="sm" variant="secondary" icon="folder" onClick={openFolder}>打开文件夹</Button>
         <Button size="sm" variant="primary" icon="plus" onClick={() => void pickAndInstall()} loading={busy}>
           选择文件
         </Button>
       </div>
+
+      {kind === 'mods' && i18nOpen ? <ModsI18nPanel instanceId={instanceId} /> : null}
 
       {scan.data?.issues.length ? (
         <Banner tone="warning" title={`发现 ${scan.data.issues.length} 个依赖问题`}>

@@ -2389,3 +2389,45 @@ body.mcl-instance-dragging * {
 .lobby-request-row__who { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .lobby-request-row__who strong { color: var(--text); font-size: 12.5px; }
 .lobby-request-row__who .muted { font-size: 11px; }
+
+/* Automatic localization panel (mods tab) */
+.i18n-panel { display: flex; flex-direction: column; gap: 14px; margin: 12px 0 14px; padding: 16px; }
+.i18n-panel__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.i18n-panel__head h3 { display: flex; align-items: center; gap: 6px; margin: 2px 0 4px; }
+.i18n-panel__head p { margin: 0; font-size: 12px; line-height: 18px; }
+.i18n-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 14px; }
+@media (max-width: 1100px) { .i18n-grid { grid-template-columns: minmax(0, 1fr); } }
+.i18n-section { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--surface-2, transparent); min-width: 0; }
+.i18n-section h4 { margin: 0; font-size: 12.5px; }
+.i18n-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--border-subtle); }
+.i18n-row:last-child { border-bottom: 0; }
+.i18n-row strong { display: block; font-size: 12px; color: var(--text); }
+.i18n-row .muted, .i18n-section .muted { font-size: 11px; line-height: 17px; }
+.i18n-row--stack { flex-direction: column; align-items: stretch; }
+.i18n-provider-box { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); }
+.i18n-provider-box__head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.i18n-inline-form { display: flex; flex-direction: column; gap: 8px; }
+.i18n-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 6px 12px; }
+.i18n-facts > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.i18n-facts span { color: var(--text-3, var(--text-2)); font-size: 10.5px; }
+.i18n-facts strong { font-size: 11.5px; word-break: break-all; }
+.i18n-hint-warn { color: var(--warning-text, var(--warning)); font-size: 11.5px; line-height: 17px; }
+.i18n-attribution { font-size: 11px; line-height: 17px; }
+.i18n-attribution a { color: var(--accent-text, var(--accent)); text-decoration: underline; }
+.i18n-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.i18n-progress { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--warning-border); border-radius: var(--radius-sm); background: var(--warning-bg); }
+.i18n-progress__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.i18n-progress .progress { height: 6px; border-radius: 3px; background: var(--border-subtle); overflow: hidden; }
+.i18n-progress .progress__bar { height: 100%; background: var(--accent, #2f7a5b); transition: width .2s ease; }
+.i18n-report__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.i18n-report__rows, .i18n-check-list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow: auto; }
+.i18n-mod-row { display: flex; flex-direction: column; gap: 4px; padding: 7px 9px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); }
+.i18n-mod-row__main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.i18n-mod-row__name { display: flex; flex-direction: column; gap: 1px; min-width: 180px; }
+.i18n-mod-row__name strong { font-size: 12px; }
+.i18n-mod-row__name .muted { font-size: 10.5px; word-break: break-all; }
+.i18n-mod-row__reason { font-size: 11px; }
+.i18n-mod-row__detail { display: flex; flex-direction: column; gap: 4px; font-size: 11px; line-height: 16px; word-break: break-all; }
+.i18n-counts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.i18n-check-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); font-size: 11.5px; }
+.i18n-check-row .muted { font-size: 10.5px; }
