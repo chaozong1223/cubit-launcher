@@ -1766,7 +1766,7 @@ body.mcl-instance-dragging * {
   max-width: 620px;
 }
 /* Expanding the version list eases in instead of snapping. */
-.ver-expand { animation: ver-expand-in 460ms var(--ease-out) both; }
+.ver-expand { animation: ver-expand-in 460ms var(--ease-out) backwards; }
 @keyframes ver-expand-in {
   from { opacity: 0; transform: translateY(-6px); }
   to { opacity: 1; transform: none; }
