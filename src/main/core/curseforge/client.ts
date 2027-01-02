@@ -7,8 +7,10 @@ import type { CurseForgeConfig } from './settings'
  *
  * Compliance:
  *   - the user key travels only in the `x-api-key` request header;
- *   - the official endpoint is tried first; a user-configured mirror is only a
- *     fallback for transient failures, never for 404/401/403;
+ *   - with a key the official endpoint is tried first and a user-configured
+ *     mirror is the fallback; without a key the configured mirror (e.g. MCIM)
+ *     is used alone and requests are retried on transient 429/5xx/network
+ *     failures, never on 404/401/403;
  *   - responses are used in memory only (no disk cache), only the fields below
  *     are parsed, and logs contain host/path/status but never headers or keys.
  */
@@ -30,6 +32,8 @@ export interface CurseForgeClientOptions {
   /** Test seam: override the official base (defaults to CurseForge v1). */
   officialBase?: string
   timeoutMs?: number
+  /** Backoff between retryable rounds (test seam; defaults to 5 retries). */
+  retryDelaysMs?: number[]
   /** Test seam: allow an HTTP mirror on this host. */
   allowInsecureHosts?: string[]
   log?: CurseForgeLogger
@@ -153,6 +157,37 @@ function isRetryableStatus(status: number): boolean {
   return status === 429 || status >= 500
 }
 
+/** Backoff between attempts for retryable statuses / transient network failures. */
+const CF_RETRY_DELAYS_MS = [600, 1800, 4500, 9000, 15000]
+
+function retryAfterDelayMs(response: Response): number | null {
+  const raw = response.headers.get('retry-after')
+  if (!raw) return null
+  const seconds = Number(raw)
+  if (Number.isFinite(seconds) && seconds >= 0 && seconds <= 10) return Math.round(seconds * 1000)
+  return null
+}
+
+function sleepBeforeRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new AppError('CATALOG.CANCELLED', 'CurseForge 请求已取消'))
+      return
+    }
+    let timer: ReturnType<typeof setTimeout>
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(new AppError('CATALOG.CANCELLED', 'CurseForge 请求已取消'))
+    }
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export class CurseForgeClient {
   private readonly config: CurseForgeConfig
   private readonly userAgent: string
@@ -161,6 +196,7 @@ export class CurseForgeClient {
   private readonly allowInsecureHosts: string[]
   private readonly log?: CurseForgeLogger
   private readonly officialBase: string
+  private readonly retryDelaysMs: number[]
   /** Host of the most recent successful request (diagnostics only). */
   lastSourceHost: string | null = null
 
@@ -172,6 +208,7 @@ export class CurseForgeClient {
     this.allowInsecureHosts = (options.allowInsecureHosts ?? []).map((host) => host.toLowerCase())
     this.log = options.log
     this.officialBase = options.officialBase ?? CF_OFFICIAL_API_BASE
+    this.retryDelaysMs = [...(options.retryDelaysMs ?? CF_RETRY_DELAYS_MS)]
   }
 
   get hasApiKey(): boolean {
@@ -229,63 +266,113 @@ export class CurseForgeClient {
     }
     const errors: string[] = []
     const bases = mirrorOnly ? [mirrorOnly] : this.apiBases()
+    const urls: URL[] = []
     for (const base of bases) {
       this.assertMirrorAllowed(base)
       const url = new URL(`${base.replace(/\/+$/, '')}${pathname}`)
       for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value)
-      const timeoutSignal = AbortSignal.timeout(this.timeoutMs)
-      const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
-      try {
-        const response = await this.fetchImpl(url, {
-          method: 'GET',
-          headers: {
-            ...(this.hasApiKey ? { 'x-api-key': this.config.apiKey as string } : {}),
-            accept: 'application/json',
-            'user-agent': this.userAgent,
-          },
-          signal: combined,
-        })
-        const host = url.hostname
-        this.log?.debug?.('curseforge api request', { host, path: pathname, status: response.status })
-        if (response.status === 404) {
-          throw new AppError('CATALOG.CF_NOT_FOUND', 'CurseForge 上找不到对应的项目或文件')
-        }
-        if (response.status === 401 || response.status === 403) {
-          throw new AppError(
-            'CATALOG.CF_ACCESS_DENIED',
-            'CurseForge API 拒绝访问：key 无效、无权限或已过期',
-            { details: { status: response.status } },
-          )
-        }
-        if (!response.ok) {
-          const message = `CurseForge API HTTP ${response.status}`
-          if (isRetryableStatus(response.status)) {
-            errors.push(`${host}: ${message}`)
-            continue
-          }
-          throw new AppError('CATALOG.CF_API_FAILED', message, {
-            retryable: false,
-            details: { status: response.status },
-          })
-        }
-        const body = (await response.json()) as { data?: unknown }
-        this.lastSourceHost = host
-        return body.data as T
-      } catch (error) {
-        if (error instanceof AppError) throw error
+      urls.push(url)
+    }
+    const retryDelays = this.retryDelaysMs
+    const maxAttempts = retryDelays.length + 1
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      // One round walks official -> mirror once; transient failures across the
+      // whole round trigger a backoff before the next round. When no key is
+      // configured the round only contains the keyless mirror.
+      let sawRetryable = false
+      let roundWaitMs: number | null = null
+      for (const url of urls) {
         if (signal?.aborted) {
           throw new AppError('CATALOG.CANCELLED', 'CurseForge 请求已取消')
         }
-        errors.push(`${url.hostname}: ${error instanceof Error ? error.message : String(error)}`)
+        const host = url.hostname
+        const timeoutSignal = AbortSignal.timeout(this.timeoutMs)
+        const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+        try {
+          const response = await this.fetchImpl(url, {
+            method: 'GET',
+            headers: {
+              ...(this.hasApiKey ? { 'x-api-key': this.config.apiKey as string } : {}),
+              accept: 'application/json',
+              'user-agent': this.userAgent,
+            },
+            signal: combined,
+          })
+          this.log?.debug?.('curseforge api request', {
+            host,
+            path: pathname,
+            status: response.status,
+            attempt: attempt + 1,
+          })
+          if (response.status === 404) {
+            throw new AppError('CATALOG.CF_NOT_FOUND', 'CurseForge 上找不到对应的项目或文件')
+          }
+          if (response.status === 401 || response.status === 403) {
+            throw new AppError(
+              'CATALOG.CF_ACCESS_DENIED',
+              'CurseForge API 拒绝访问：key 无效、无权限或已过期',
+              { details: { status: response.status } },
+            )
+          }
+          if (!response.ok) {
+            const message = `CurseForge API HTTP ${response.status}`
+            if (isRetryableStatus(response.status)) {
+              sawRetryable = true
+              const retryAfter = retryAfterDelayMs(response)
+              if (retryAfter !== null && (roundWaitMs === null || retryAfter > roundWaitMs)) {
+                roundWaitMs = retryAfter
+              }
+              errors.push(`${host}: ${message}（第 ${attempt + 1} 次尝试）`)
+              try {
+                await response.body?.cancel()
+              } catch {
+                // The retry does not depend on draining the failed response.
+              }
+              continue
+            }
+            throw new AppError('CATALOG.CF_API_FAILED', message, {
+              retryable: false,
+              details: { status: response.status },
+            })
+          }
+          const body = (await response.json()) as { data?: unknown }
+          this.lastSourceHost = host
+          return body.data as T
+        } catch (error) {
+          if (error instanceof AppError) throw error
+          if (signal?.aborted) {
+            throw new AppError('CATALOG.CANCELLED', 'CurseForge 请求已取消')
+          }
+          const message = error instanceof Error ? error.message : String(error)
+          sawRetryable = true
+          errors.push(`${host}: ${message}（第 ${attempt + 1} 次尝试）`)
+        }
+      }
+      if (!sawRetryable) break
+      if (attempt + 1 < maxAttempts) {
+        const waitMs = Math.max(retryDelays[attempt]!, roundWaitMs ?? 0)
+        this.log?.warn?.('curseforge api transient failure; retrying', {
+          hosts: urls.map((url) => url.hostname),
+          path: pathname,
+          attempt: attempt + 1,
+          waitMs,
+        })
+        await sleepBeforeRetry(waitMs, signal)
       }
     }
-    throw new AppError('CATALOG.CF_UNAVAILABLE', 'CurseForge API 暂时不可用（官方与镜像均失败）', {
+    const retried = retryDelays.length > 0 ? `，已重试 ${retryDelays.length} 次` : ''
+    const message = mirrorOnly
+      ? `CurseForge 镜像 API 暂时不可用（${new URL(mirrorOnly).host}${retried}）`
+      : `CurseForge API 暂时不可用（官方与镜像均失败${retried}）`
+    throw new AppError('CATALOG.CF_UNAVAILABLE', message, {
       retryable: true,
       details: {
         attempts: errors,
-        hint: this.config.mirrorBase
-          ? '已尝试官方与配置的镜像；请检查网络或稍后重试。'
-          : '可在设置中配置 CurseForge API 镜像后重试。',
+        hint: mirrorOnly
+          ? '镜像请求多次失败；请稍后重新导入或检查网络。'
+          : this.config.mirrorBase
+            ? '已尝试官方与配置的镜像；请检查网络或稍后重试。'
+            : '可在设置中配置 CurseForge API 镜像后重试。',
       },
     })
   }

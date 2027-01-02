@@ -51,6 +51,7 @@ async function withClient(
   options: {
     apiKey?: string | null
     mirrorBase?: string | null
+    retryDelaysMs?: number[]
     settings?: (server: TestServer) => { officialBase: string; mirrorBase?: string | null }
   } = {},
 ) {
@@ -66,6 +67,7 @@ async function withClient(
     officialBase,
     allowInsecureHosts: ['127.0.0.1'],
     timeoutMs: 5_000,
+    ...(options.retryDelaysMs ? { retryDelaysMs: options.retryDelaysMs } : {}),
   })
   return { server, client }
 }
@@ -454,6 +456,54 @@ describe('CurseForge client', () => {
     await server.close()
   })
 
+  it('retries transient failures from a keyless mirror before succeeding', async () => {
+    const { server, client } = await withClient({
+      apiKey: null,
+      retryDelaysMs: [1, 1, 1],
+      settings: (s) => ({
+        officialBase: `${s.baseUrl}/v1`,
+        mirrorBase: `${s.baseUrl}/mirror`,
+      }),
+    })
+    let calls = 0
+    server.route('/mirror/mods/search', (_req, res) => {
+      calls += 1
+      if (calls < 3) {
+        res.writeHead(502, { 'content-length': 0 }).end()
+        return
+      }
+      res
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ data: [project()] }))
+    })
+    const found = await client.searchModpacks('atm9')
+    expect(found?.slug).toBe('atm9')
+    expect(calls).toBe(3)
+    expect(server.count('/mirror/mods/search')).toBe(3)
+    expect(server.requests.every((request) => request.headers['x-api-key'] === undefined)).toBe(true)
+    await server.close()
+  })
+
+  it('reports a mirror-specific failure after exhausting retries', async () => {
+    const { server, client } = await withClient({
+      apiKey: null,
+      retryDelaysMs: [1, 1],
+      settings: (s) => ({
+        officialBase: `${s.baseUrl}/v1`,
+        mirrorBase: `${s.baseUrl}/mirror`,
+      }),
+    })
+    server.route('/mirror/mods/search', (_req, res) => {
+      res.writeHead(502, { 'content-length': 0 }).end()
+    })
+    await expect(client.searchModpacks('atm9')).rejects.toMatchObject({
+      code: 'CATALOG.CF_UNAVAILABLE',
+      message: expect.stringContaining('CurseForge 镜像 API 暂时不可用'),
+    })
+    expect(server.count('/mirror/mods/search')).toBe(3)
+    await server.close()
+  })
+
   it('keeps downloadUrl null (distribution disabled) and parses hashes', async () => {
     const { server, client } = await withClient()
     server.json('/v1/mods/123/files/456', { data: file(456, { downloadUrl: null }) })
@@ -520,6 +570,7 @@ describe('CurseForge client', () => {
       officialBase: 'http://127.0.0.1:1/v1',
       allowInsecureHosts: ['127.0.0.1'],
       timeoutMs: 500,
+      retryDelaysMs: [],
     })
     await expect(unreachable.searchModpacks('atm9')).rejects.toMatchObject({
       code: 'CATALOG.CF_UNAVAILABLE',
