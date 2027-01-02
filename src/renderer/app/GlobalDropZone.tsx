@@ -623,9 +623,11 @@ export function GlobalDropZone() {
       {/* A small pill while dragging: the old full-screen card blocked the
           whole window just to say "drop here". */}
       {dragging ? (
-        <div className={`global-drop-mini${target ? '' : ' global-drop-mini--warn'}`} aria-hidden="true">
+        <div className="global-drop-mini" aria-hidden="true">
           <SvgIcon name="upload" />
-          <span>{target ? '松手导入' : '请先选择实例'}</span>
+          <span>
+            {target ? '松手导入' : '松手导入（整合包自动新建实例；模组/资源包需先选实例）'}
+          </span>
         </div>
       ) : null}
 
@@ -688,7 +690,7 @@ export function GlobalDropZone() {
 
       {!target && !dragging && !feedback && !unknown && !progress && instances.status === 'ready' ? (
         <div className="global-drop-hint" aria-hidden="true">
-          请先在主页实例列表选中一个实例，再拖入 .jar / 资源包 / 光影 / 投影；整合包会自动创建实例，.minecraft 文件夹会切换目录
+          拖入 .jar / 资源包 / 光影 / 投影前需先在主页选中实例；整合包会自动创建实例，.minecraft 文件夹会切换目录
         </div>
       ) : null}
     </>

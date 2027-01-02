@@ -1753,7 +1753,6 @@ body.mcl-instance-dragging * {
   animation: nw-fade-in 160ms var(--ease-out);
 }
 .global-drop-mini svg { width: 15px; height: 15px; }
-.global-drop-mini--warn { border-color: var(--warning-solid, var(--warning)); color: var(--warning-text); }
 /* Inline "create a new game directory" form. */
 .mc-dir-create {
   display: flex;
