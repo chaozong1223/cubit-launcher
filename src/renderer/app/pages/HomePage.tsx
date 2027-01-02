@@ -919,13 +919,19 @@ function PendingHero({ info, onRetry }: { info: UiErrorInfo; onRetry: () => void
   )
 }
 
+/**
+ * Last instance explicitly picked during this renderer session. A fresh app
+ * launch starts with nothing selected; navigating away and back keeps the pick.
+ */
+let homeSessionSelectedId: string | null = null
+
 export function HomePage() {
   const backend = useBackend()
   const system = useSystem()
   const accountState = useCurrentAccount()
   const currentAccount = accountState.data?.accounts.find((account) => account.id === accountState.data?.selectedId) ?? accountState.data?.accounts[0] ?? null
   const instances = useAsync(() => backend.instances.list(), [])
-  const [selectedId, setSelectedId] = useState<string | null>(() => localStorage.getItem('mcl.global.instanceId'))
+  const [selectedId, setSelectedId] = useState<string | null>(() => homeSessionSelectedId)
   const [pendingDelete, setPendingDelete] = useState<InstanceSummary | null>(null)
   const [importOpen, setImportOpen] = useState(false)
   const [dirPanelOpen, setDirPanelOpen] = useState(false)
@@ -974,9 +980,13 @@ export function HomePage() {
   const [deleteError, setDeleteError] = useState<UiErrorInfo | null>(null)
 
   const selected = useMemo(() => {
-    if (!instances.data || instances.data.length === 0) return null
-    return instances.data.find((item) => item.id === selectedId) ?? instances.data[0]
+    if (!instances.data || !selectedId) return null
+    return instances.data.find((item) => item.id === selectedId) ?? null
   }, [instances.data, selectedId])
+
+  useEffect(() => {
+    homeSessionSelectedId = selectedId
+  }, [selectedId])
 
   useEffect(() => {
     // Only an explicit row selection is remembered. The fallback (first
@@ -1523,6 +1533,8 @@ export function HomePage() {
             <Hero key={selected.id} instance={selected} onChanged={instances.reload} />
           ) : pendingInfo ? (
             <PendingHero info={pendingInfo} onRetry={instances.reload} />
+          ) : instances.data && instances.data.length > 0 ? (
+            null
           ) : (
             <Card className="nw-empty-card">
               <EmptyState
