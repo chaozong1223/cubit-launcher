@@ -20,6 +20,7 @@ export function LinkSettingsPanel() {
   const backend = useBackend()
   const settings = useAsync(() => backend.link.settings(), [])
   const [manualIp, setManualIp] = useState('')
+  const [lobbyUrl, setLobbyUrl] = useState('')
   const [relays, setRelays] = useState<string[]>([])
   const [relayDraft, setRelayDraft] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
@@ -32,6 +33,7 @@ export function LinkSettingsPanel() {
   useEffect(() => {
     if (!data) return
     setManualIp(data.manualPublicIp ?? '')
+    setLobbyUrl(data.lobbyBaseUrl ?? '')
     setRelays(data.relayPeers)
   }, [data])
 
@@ -91,6 +93,17 @@ export function LinkSettingsPanel() {
           : '已关闭「强制仅走中继」，恢复 P2P/中继自动选择。',
       )
       return result
+    })
+
+  const saveLobby = () =>
+    run('save-lobby', async () => {
+      const result = await backend.link.updateSettings({ lobbyBaseUrl: lobbyUrl.trim() })
+      setLobbyUrl(result.lobbyBaseUrl ?? '')
+      setNotice(
+        result.lobbyBaseUrl
+          ? `已保存联机大厅地址 ${result.lobbyBaseUrl}：房主新创建的房间会注册到大厅，成员可用 6 位房间码跨网申请加入（房主默认逐次审批）。修改后需要重新开房才会生效。`
+          : '已清空联机大厅地址：跨网不能再用 6 位房间码，请使用完整邀请码或同局域网短码。',
+      )
     })
 
   const addPreset = (peer: string) => {
@@ -304,6 +317,44 @@ export function LinkSettingsPanel() {
                   label="强制仅走中继"
                   disabled={busy !== null}
                 />
+              </div>
+            </div>
+
+            <div className="setting-group setting-group--stack">
+              <div className="setting-group__text">
+                <div className="setting-group__title">
+                  联机大厅（跨网 6 位房间码）
+                  <Badge tone={data.lobbyBaseUrl ? 'success' : 'outline'}>
+                    {data.lobbyBaseUrl ? '已配置' : '默认关闭'}
+                  </Badge>
+                </div>
+                <div className="setting-group__desc">
+                  留空即关闭：6 位房间码只在同一局域网内有效，跨网要用完整邀请码。
+                  填入自托管大厅地址（https://…；本机演示允许 http://127.0.0.1:端口）后，房主新创建的房间会注册到大厅，
+                  成员输入 6 位房间码即可跨网申请加入，由房主在房间里逐个同意。大厅只做房间码解析、审批与票据转发，
+                  Minecraft 流量不经过大厅。修改地址后需要重新开房才会生效。
+                </div>
+              </div>
+              <div className="link-settings-row">
+                <Field label="大厅地址" hint="例如 https://lobby.example.com；留空关闭">
+                  <Input
+                    value={lobbyUrl}
+                    onChange={(event) => setLobbyUrl(event.target.value)}
+                    placeholder="https://lobby.example.com 或 http://127.0.0.1:8787"
+                    aria-label="联机大厅地址"
+                  />
+                </Field>
+                <div className="link-settings-row__actions">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={busy === 'save-lobby'}
+                    disabled={busy !== null}
+                    onClick={() => void saveLobby()}
+                  >
+                    保存
+                  </Button>
+                </div>
               </div>
             </div>
 

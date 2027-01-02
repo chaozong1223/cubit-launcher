@@ -76,6 +76,8 @@ import type {
   JoinRoomInput,
   LanWorldsInput,
   LanWorldsOutput,
+  LobbyJoinStatusOutput,
+  LobbyRequestsOutput,
   LinkErrorInfo,
   NetSettings,
   NetSettingsUpdate,
@@ -174,12 +176,14 @@ export class NotWiredError extends Error {
 export class BackendError extends Error {
   readonly code: string
   readonly retryable: boolean
+  readonly details?: Record<string, unknown>
 
-  constructor(code: string, message: string, retryable = false) {
+  constructor(code: string, message: string, retryable = false, details?: Record<string, unknown>) {
     super(message)
     this.name = 'BackendError'
     this.code = code
     this.retryable = retryable
+    this.details = details
   }
 }
 
@@ -340,6 +344,7 @@ export function describeError(error: unknown): UiErrorInfo {
       detail: error.message,
       code: error.code,
       retryable: error.retryable,
+      ...(error.details ? { details: error.details } : {}),
     }
   }
 
@@ -390,7 +395,12 @@ async function invoke<T>(
   }
 
   if (!result.ok) {
-    throw new BackendError(result.error.code, result.error.message, result.error.retryable)
+    throw new BackendError(
+      result.error.code,
+      result.error.message,
+      result.error.retryable,
+      result.error.details,
+    )
   }
   return result.data
 }
@@ -567,6 +577,9 @@ const CH = {
   netShareServer: channelOf('net', 'shareServer'),
   netJoin: channelOf('net', 'join'),
   netPreviewInvite: channelOf('net', 'previewInvite'),
+  netLobbyJoinStatus: channelOf('net', 'lobbyJoinStatus'),
+  netLobbyRequests: channelOf('net', 'lobbyRequests'),
+  netApproveJoin: channelOf('net', 'approveJoin'),
   netLeave: channelOf('net', 'leave'),
   netCopyInvite: channelOf('net', 'copyInvite'),
   netEnterWorld: channelOf('net', 'enterWorld'),
@@ -946,6 +959,9 @@ export interface Backend {
       host: { name: string; mcVersion: string; loader: string; loaderVersion?: string | null }
       expiresAt: number
     }>
+    lobbyJoinStatus(input: { code: string; requestId: string }): Promise<LobbyJoinStatusOutput>
+    lobbyRequests(): Promise<LobbyRequestsOutput>
+    approveJoin(input: { requestId: string; approve: boolean }): Promise<{ ok: boolean }>
     leave(): Promise<{ ok: boolean }>
     copyInvite(): Promise<CopyInviteOutput>
     enterWorld(input: EnterWorldInput): Promise<{ sessionId: string; server: { host: string; port: number } }>
@@ -961,6 +977,7 @@ export interface Backend {
     subscribeWorld(callback: (world: WorldInfo) => void): () => void
     subscribeError(callback: (error: LinkErrorInfo) => void): () => void
     subscribeLanWorlds(callback: (event: LanWorldsOutput) => void): () => void
+    subscribeLobbyRequests(callback: (payload: LobbyRequestsOutput) => void): () => void
   }
   settings: {
     load(): Promise<unknown>
@@ -1335,6 +1352,11 @@ export const ipcBackend: Backend = {
         host: { name: string; mcVersion: string; loader: string; loaderVersion?: string | null }
         expiresAt: number
       }>('预览邀请码', CH.netPreviewInvite, input),
+    lobbyJoinStatus: (input) =>
+      invoke<LobbyJoinStatusOutput>('查询跨网加入申请', CH.netLobbyJoinStatus, input),
+    lobbyRequests: () => invoke<LobbyRequestsOutput>('跨网加入申请列表', CH.netLobbyRequests),
+    approveJoin: (input) =>
+      invoke<{ ok: boolean }>('审批跨网加入申请', CH.netApproveJoin, input),
     leave: () => invoke<{ ok: boolean }>('离开房间', CH.netLeave),
     copyInvite: () => invoke<CopyInviteOutput>('复制邀请码', CH.netCopyInvite),
     enterWorld: (input) =>
@@ -1352,6 +1374,7 @@ export const ipcBackend: Backend = {
     subscribeWorld: (callback) => on('mc:net:evt:world', callback),
     subscribeError: (callback) => on('mc:net:evt:error', callback),
     subscribeLanWorlds: (callback) => on('mc:net:evt:lanWorlds', callback),
+    subscribeLobbyRequests: (callback) => on('mc:net:evt:lobbyRequests', callback),
   },
   settings: {
     channel: 'mc:store:settings',

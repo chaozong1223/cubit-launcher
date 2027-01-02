@@ -6,6 +6,7 @@ import {
   DEFAULT_NET_CONFIG,
   configFile,
   loadNetConfig,
+  normalizeLobbyBaseUrl,
   normalizePublicHost,
   normalizeRelayPeer,
   normalizeRelayPeers,
@@ -130,5 +131,54 @@ describe('net config file', () => {
     expect(saved.publicIp).toBeNull()
     expect(saved.relayPeers).toEqual([])
     expect(saved.autoProbe).toBe(true)
+  })
+
+  it('persists opt-in relay switches and the lobby URL, normalizing bad values', () => {
+    const root = tempRoot()
+    saveNetConfig(root, {
+      ...DEFAULT_NET_CONFIG,
+      publicRelays: true,
+      forceRelay: true,
+      lobbyBaseUrl: 'https://lobby.example.com/',
+    })
+    expect(loadNetConfig(root)).toMatchObject({
+      publicRelays: true,
+      forceRelay: true,
+      lobbyBaseUrl: 'https://lobby.example.com',
+    })
+    saveNetConfig(root, { ...DEFAULT_NET_CONFIG, lobbyBaseUrl: 'http://public.example.com' })
+    expect(loadNetConfig(root).lobbyBaseUrl).toBeNull()
+    expect(DEFAULT_NET_CONFIG).toMatchObject({
+      publicRelays: false,
+      forceRelay: false,
+      lobbyBaseUrl: null,
+    })
+  })
+})
+
+describe('normalizeLobbyBaseUrl', () => {
+  it('accepts https and loopback http, stripping a trailing slash', () => {
+    expect(normalizeLobbyBaseUrl('https://lobby.example.com/')).toBe('https://lobby.example.com')
+    expect(normalizeLobbyBaseUrl('https://lobby.example.com/base/')).toBe(
+      'https://lobby.example.com/base',
+    )
+    expect(normalizeLobbyBaseUrl('http://127.0.0.1:8787')).toBe('http://127.0.0.1:8787')
+    expect(normalizeLobbyBaseUrl('http://localhost:8787/')).toBe('http://localhost:8787')
+  })
+
+  it('refuses plain http on public hosts, credentials, query/hash and junk', () => {
+    for (const value of [
+      'http://lobby.example.com',
+      'https://user:pass@lobby.example.com',
+      'https://lobby.example.com?x=1',
+      'https://lobby.example.com#frag',
+      'ftp://lobby.example.com',
+      'lobby.example.com',
+      '',
+      null,
+      42,
+    ]) {
+      expect(normalizeLobbyBaseUrl(value)).toBeNull()
+    }
   })
 })

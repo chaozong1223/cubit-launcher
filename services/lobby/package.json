@@ -1,0 +1,9 @@
+{
+  "name": "mcl-lobby",
+  "private": true,
+  "type": "module",
+  "description": "Cubit Launcher cross-network 6-character room-code lobby (optional, self-hosted)",
+  "scripts": {
+    "start": "node src/main.ts"
+  }
+}

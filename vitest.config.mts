@@ -17,7 +17,7 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
-    include: ['src/**/*.test.ts'],
+    include: ['src/**/*.test.ts', 'services/lobby/test/**/*.test.ts'],
     // Windows + child-process tests need a little more headroom than the default.
     testTimeout: 20_000,
     hookTimeout: 20_000,

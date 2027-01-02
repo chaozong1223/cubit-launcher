@@ -7,6 +7,8 @@ import type {
   JoinRoomInput,
   LanWorldsInput,
   LanWorldsOutput,
+  LobbyJoinStatusOutput,
+  LobbyRequestsOutput,
   NetSettings,
   NetSettingsUpdate,
   PreviewInviteInput,
@@ -31,6 +33,11 @@ export function makeHandlers(service: RoomService) {
     shareServer: (input: ShareServerInput): Promise<RoomInfo> => service.shareServer(input),
     join: (input: JoinRoomInput): Promise<RoomInfo> => service.join(input),
     previewInvite: (input: PreviewInviteInput): PreviewInviteOutput => service.previewInvite(input),
+    lobbyJoinStatus: (input: { code: string; requestId: string }): Promise<LobbyJoinStatusOutput> =>
+      service.lobbyJoinStatus(input),
+    lobbyRequests: (): LobbyRequestsOutput => service.lobbyRequests(),
+    approveJoin: (input: { requestId: string; approve: boolean }): Promise<{ ok: boolean }> =>
+      service.approveJoin(input),
     leave: (): Promise<{ ok: boolean }> => service.leave(),
     status: (): RoomInfo | null => service.status(),
     copyInvite: (): Promise<CopyInviteOutput> => service.copyInvite(),

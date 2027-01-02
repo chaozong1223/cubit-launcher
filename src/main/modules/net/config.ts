@@ -25,6 +25,8 @@ export interface NetModuleConfig {
   publicRelays: boolean
   /** Send `--disable-p2p` so every peer connection stays on relays. */
   forceRelay: boolean
+  /** Independent lobby base URL; empty disables cross-network 6-digit codes. */
+  lobbyBaseUrl: string | null
 }
 
 export const DEFAULT_NET_CONFIG: NetModuleConfig = {
@@ -37,6 +39,7 @@ export const DEFAULT_NET_CONFIG: NetModuleConfig = {
   autoProbe: true,
   publicRelays: false,
   forceRelay: false,
+  lobbyBaseUrl: null,
 }
 
 export function configFile(dataRoot: string): string {
@@ -118,6 +121,29 @@ export function normalizeRelayPeers(value: unknown): string[] {
   return peers
 }
 
+/**
+ * Lobby endpoint: HTTPS anywhere, or plain HTTP only for loopback local demos.
+ * Credentials/query/hash are refused because the URL ends up in request logs
+ * and user settings. Returns the normalized base URL without a trailing slash.
+ */
+export function normalizeLobbyBaseUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const raw = value.trim()
+  if (!raw || raw.length > 500) return null
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    return null
+  }
+  if (url.username || url.password || url.search || url.hash) return null
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null
+  const loopback = ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(url.hostname.toLowerCase())
+  if (url.protocol === 'http:' && !loopback) return null
+  const path = url.pathname.replace(/\/+$/, '')
+  return `${url.origin}${path}`
+}
+
 function sanitize(config: NetModuleConfig): NetModuleConfig {
   const maxMembers =
     Number.isInteger(config.maxMembers) && config.maxMembers >= 2 && config.maxMembers <= 8
@@ -133,5 +159,6 @@ function sanitize(config: NetModuleConfig): NetModuleConfig {
     autoProbe: config.autoProbe !== false,
     publicRelays: config.publicRelays === true,
     forceRelay: config.forceRelay === true,
+    lobbyBaseUrl: normalizeLobbyBaseUrl(config.lobbyBaseUrl),
   }
 }

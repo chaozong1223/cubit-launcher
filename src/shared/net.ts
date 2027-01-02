@@ -37,6 +37,11 @@ export const LINK_ERROR_CODES = [
   'PORT_MAPPING_REQUIRED',
   'FIREWALL_BLOCKED',
   'WORLD_NOT_FOUND',
+  'LOBBY_UNAVAILABLE',
+  'LOBBY_RATE_LIMITED',
+  'JOIN_PENDING',
+  'JOIN_REJECTED',
+  'JOIN_EXPIRED',
   'ADMIN_REQUIRED',
   'LAUNCH_FAILED',
   'INTERNAL',
@@ -69,6 +74,11 @@ export const LINK_ERROR_MESSAGES: Record<LinkErrorCode, string> = {
   PORT_MAPPING_REQUIRED: '需要手动映射端口',
   FIREWALL_BLOCKED: 'Windows 防火墙可能拦截了 Java',
   WORLD_NOT_FOUND: '未检测到 LAN 世界，请在游戏内“对局域网开放”',
+  LOBBY_UNAVAILABLE: '联机大厅暂时不可用，请改用同局域网短码或完整邀请码',
+  LOBBY_RATE_LIMITED: '操作太频繁，请稍后重试',
+  JOIN_PENDING: '已提交加入申请，等待房主同意',
+  JOIN_REJECTED: '房主拒绝了加入申请',
+  JOIN_EXPIRED: '加入申请已过期，请重新申请',
   ADMIN_REQUIRED: '此操作需要管理员权限',
   LAUNCH_FAILED: '启动游戏失败',
   INTERNAL: '联机模块内部错误',
@@ -213,6 +223,8 @@ export const CreateRoomInputSchema = z.object({
   transport: z.enum(['lan', 'auto']).default('auto'),
   /** Explicit consent to download/start the LGPL tunnel sidecar. */
   consentTunnel: z.boolean().default(false),
+  /** Host opt-in: approve lobby join requests automatically (D3 default false). */
+  autoApprove: z.boolean().default(false),
 })
 export type CreateRoomInput = z.infer<typeof CreateRoomInputSchema>
 
@@ -275,6 +287,8 @@ export const NetSettingsSchema = z.object({
   forceRelay: z.boolean().default(false),
   /** Last `UDP Stun Type` reported by EasyTier (Unknown/FullCone/...). */
   stunType: z.string().nullable().default(null),
+  /** Lobby base URL; null/empty disables cross-network 6-digit codes. */
+  lobbyBaseUrl: z.string().nullable().default(null),
 })
 export type NetSettings = z.infer<typeof NetSettingsSchema>
 
@@ -285,6 +299,7 @@ export const NetSettingsUpdateSchema = z.object({
   relayPeers: z.array(z.string().max(255)).max(4).optional(),
   publicRelays: z.boolean().optional(),
   forceRelay: z.boolean().optional(),
+  lobbyBaseUrl: z.string().max(512).optional(),
 })
 export type NetSettingsUpdate = z.infer<typeof NetSettingsUpdateSchema>
 
@@ -316,6 +331,8 @@ export const ShareServerInputSchema = z.object({
   loader: ServerLoader.optional(),
   /** Optional loader build for version-precise matching; old callers omit it. */
   loaderVersion: z.string().max(64).nullable().optional(),
+  /** Host opt-in for the lobby to auto-approve cross-network 6-digit joins. */
+  autoApprove: z.boolean().optional(),
 })
 export type ShareServerInput = z.infer<typeof ShareServerInputSchema>
 
@@ -332,6 +349,29 @@ export const PreviewInviteOutputSchema = z.object({
 })
 export type PreviewInviteInput = z.infer<typeof PreviewInviteInputSchema>
 export type PreviewInviteOutput = z.infer<typeof PreviewInviteOutputSchema>
+
+export const LobbyJoinRequestSchema = z.object({
+  id: z.string().min(1),
+  memberName: z.string(),
+  mcVersion: z.string(),
+  loader: z.string(),
+  loaderVersion: z.string().nullable().optional(),
+  createdAt: z.number().int(),
+})
+export type LobbyJoinRequest = z.infer<typeof LobbyJoinRequestSchema>
+
+export const LobbyRequestsOutputSchema = z.object({
+  requests: z.array(LobbyJoinRequestSchema),
+  autoApprove: z.boolean().default(false),
+})
+export type LobbyRequestsOutput = z.infer<typeof LobbyRequestsOutputSchema>
+
+export const LobbyJoinStatusOutputSchema = z.object({
+  state: z.enum(['pending', 'approved', 'rejected', 'expired']),
+  ticket: z.string().optional(),
+  reason: z.string().optional(),
+})
+export type LobbyJoinStatusOutput = z.infer<typeof LobbyJoinStatusOutputSchema>
 
 /**
  * Community relay candidates measured reachable from an Azure runner on
@@ -352,6 +392,18 @@ export const contract = defineContract({
     shareServer: { input: ShareServerInputSchema, output: RoomInfoSchema },
     join: { input: JoinRoomInputSchema, output: RoomInfoSchema },
     previewInvite: { input: PreviewInviteInputSchema, output: PreviewInviteOutputSchema },
+    lobbyJoinStatus: {
+      input: z.object({
+        code: z.string().min(1).max(16),
+        requestId: z.string().min(1).max(96),
+      }),
+      output: LobbyJoinStatusOutputSchema,
+    },
+    lobbyRequests: { input: z.void(), output: LobbyRequestsOutputSchema },
+    approveJoin: {
+      input: z.object({ requestId: z.string().min(1).max(96), approve: z.boolean() }),
+      output: z.object({ ok: z.boolean() }),
+    },
     leave: { input: z.void(), output: z.object({ ok: z.boolean() }) },
     status: { input: z.void(), output: RoomInfoSchema.nullable() },
     copyInvite: { input: z.void(), output: CopyInviteOutputSchema },
@@ -389,6 +441,7 @@ export const contract = defineContract({
     world: { payload: WorldSchema },
     error: { payload: LinkErrorSchema },
     lanWorlds: { payload: LanWorldsOutputSchema },
+    lobbyRequests: { payload: LobbyRequestsOutputSchema },
   },
 })
 
@@ -399,6 +452,9 @@ export interface LinkService {
   create(input: CreateRoomInput): Promise<RoomInfo>
   join(input: JoinRoomInput): Promise<RoomInfo>
   previewInvite(input: PreviewInviteInput): PreviewInviteOutput
+  lobbyJoinStatus(input: { code: string; requestId: string }): Promise<LobbyJoinStatusOutput>
+  lobbyRequests(): LobbyRequestsOutput
+  approveJoin(input: { requestId: string; approve: boolean }): Promise<{ ok: boolean }>
   leave(): Promise<{ ok: boolean }>
   status(): RoomInfo | null
   copyInvite(): Promise<CopyInviteOutput>

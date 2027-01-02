@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { CreateRoomInput, LanWorld, LanWorldsOutput, RoomInfo, RoomMember, Transport } from '@shared/net'
+import type { CreateRoomInput, LanWorld, LanWorldsOutput, LobbyJoinRequest, RoomInfo, RoomMember, Transport } from '@shared/net'
 import type { LaunchState } from '@shared/launch'
 import { useBackend } from '../data/BackendContext'
 import { describeError, type LaunchStatusEvent, type UiErrorInfo } from '../data/backend'
@@ -425,6 +425,16 @@ export function LinkPage() {
   const [guideOpen, setGuideOpen] = useState(false)
   const [guideReady, setGuideReady] = useState(false)
   const [pendingHost, setPendingHost] = useState<HostVersionInfo | null>(null)
+  const [autoApprove, setAutoApprove] = useState(false)
+  const [lobbyPending, setLobbyPending] = useState<{
+    code: string
+    requestId: string
+    host: HostVersionInfo
+  } | null>(null)
+  const [lobbyPendingNote, setLobbyPendingNote] = useState<string | null>(null)
+  const [lobbyRequests, setLobbyRequests] = useState<LobbyJoinRequest[]>([])
+  const [lobbyAutoApprove, setLobbyAutoApprove] = useState(false)
+  const [decidingId, setDecidingId] = useState<string | null>(null)
   const auth = useCurrentAccount()
 
   const firstReady = useMemo(() => instances.data?.find((instance) => instance.state === 'ready') ?? null, [instances.data])
@@ -471,6 +481,124 @@ export function LinkPage() {
     return () => offs.forEach((off) => off())
   }, [backend, link.reload])
 
+  // Host approval queue: subscribe to lobby poll events, then load the current
+  // snapshot in case the room was already showing requests before mount.
+  useEffect(() => {
+    if (room?.role !== 'host') {
+      setLobbyRequests([])
+      setLobbyAutoApprove(false)
+      return
+    }
+    let cancelled = false
+    const off = backend.link.subscribeLobbyRequests((payload) => {
+      setLobbyRequests(payload.requests)
+      setLobbyAutoApprove(payload.autoApprove)
+    })
+    void backend.link.lobbyRequests().then((payload) => {
+      if (cancelled) return
+      setLobbyRequests(payload.requests)
+      setLobbyAutoApprove(payload.autoApprove)
+    }).catch(() => undefined)
+    return () => {
+      cancelled = true
+      off()
+    }
+  }, [backend, room?.role, room?.code])
+
+  // Cross-network 6-digit join: poll the lobby for the host's decision, then
+  // dial the full ticket handed back on approval.
+  useEffect(() => {
+    const pending = lobbyPending
+    if (!pending) return
+    let cancelled = false
+    let timer: number | null = null
+    const applyJoinError = (cause: unknown) => {
+      const err = cause as { details?: { host?: HostVersionInfo } } | null
+      const host = err?.details?.host
+      if (host && hostNeedsInstall(selectedInstance, host)) {
+        setPendingHost(host)
+      } else {
+        setActionError(describeError(cause))
+      }
+    }
+    const tick = async () => {
+      try {
+        const status = await backend.link.lobbyJoinStatus({ code: pending.code, requestId: pending.requestId })
+        if (cancelled) return
+        if (status.state === 'approved' && status.ticket) {
+          cancelled = true
+          setLobbyPending(null)
+          setLobbyPendingNote(null)
+          setBusy(true)
+          try {
+            const info = await backend.link.join({ ticket: status.ticket, instanceId: selectedInstance?.id ?? null })
+            if (info.state === 'error' && info.error) {
+              if (
+                (info.error.code === 'VERSION_MISMATCH' || info.error.code === 'LOADER_MISMATCH') &&
+                hostNeedsInstall(selectedInstance, info.host)
+              ) {
+                setPendingHost(info.host)
+              } else {
+                setActionError({
+                  kind: 'error',
+                  title: info.error.message,
+                  detail: info.error.code,
+                  code: info.error.code,
+                  retryable: info.error.retryable,
+                })
+              }
+            }
+          } catch (cause) {
+            applyJoinError(cause)
+          } finally {
+            setRole('member')
+            setBusy(false)
+            link.reload()
+          }
+          return
+        }
+        if (status.state === 'rejected' || status.state === 'expired') {
+          cancelled = true
+          setLobbyPending(null)
+          setLobbyPendingNote(null)
+          setActionError({
+            kind: 'error',
+            title: status.state === 'rejected' ? '房主拒绝了加入申请' : '加入申请已过期',
+            detail:
+              status.state === 'rejected'
+                ? '房主拒绝了这次加入申请；可以联系房主后重新申请。'
+                : '加入申请已过期，请重新输入 6 位房间码申请加入。',
+            code: status.state === 'rejected' ? 'JOIN_REJECTED' : 'JOIN_EXPIRED',
+            retryable: true,
+          })
+          return
+        }
+        setLobbyPendingNote(null)
+      } catch (cause) {
+        if (cancelled) return
+        const code = (cause as { code?: string } | null)?.code
+        if (code === 'JOIN_EXPIRED' || code === 'ROOM_NOT_FOUND' || code === 'ROOM_CLOSED') {
+          cancelled = true
+          setLobbyPending(null)
+          setLobbyPendingNote(null)
+          setActionError(describeError(cause))
+          return
+        }
+        setLobbyPendingNote(
+          code === 'LOBBY_RATE_LIMITED'
+            ? '查询过于频繁，稍后自动重试…'
+            : '暂时无法联系联机大厅，自动重试中…',
+        )
+      }
+      if (!cancelled) timer = window.setTimeout(() => { void tick() }, 1200)
+    }
+    void tick()
+    return () => {
+      cancelled = true
+      if (timer !== null) window.clearTimeout(timer)
+    }
+  }, [lobbyPending?.code, lobbyPending?.requestId, selectedInstance?.id, backend, link.reload])
+
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true)
     setActionError(null)
@@ -490,8 +618,24 @@ export function LinkPage() {
       return
     }
     setRole('host')
-    const input: CreateRoomInput = { instanceId: selectedInstance.id, transport, consentTunnel }
+    const input: CreateRoomInput = { instanceId: selectedInstance.id, transport, consentTunnel, autoApprove }
     void run(() => backend.link.create(input))
+  }
+
+  const decideJoin = (requestId: string, approve: boolean) => {
+    if (decidingId !== null) return
+    setDecidingId(requestId)
+    setActionError(null)
+    void (async () => {
+      try {
+        await backend.link.approveJoin({ requestId, approve })
+        setLobbyRequests((current) => current.filter((item) => item.id !== requestId))
+      } catch (cause) {
+        setActionError(describeError(cause))
+      } finally {
+        setDecidingId(null)
+      }
+    })()
   }
 
   const jumpToDownload = (host: HostVersionInfo) => {
@@ -525,6 +669,16 @@ export function LinkPage() {
         }
         const info = await backend.link.join({ ticket, instanceId: selectedInstance?.id ?? null })
         if (info.state === 'error' && info.error) {
+          if (info.error.code === 'JOIN_PENDING') {
+            const details = info.error.details as
+              | { code?: string; requestId?: string; host?: HostVersionInfo }
+              | undefined
+            if (typeof details?.code === 'string' && typeof details.requestId === 'string' && details.host) {
+              setLobbyPending({ code: details.code, requestId: details.requestId, host: details.host })
+              setLobbyPendingNote(null)
+              return
+            }
+          }
           if (
             (info.error.code === 'VERSION_MISMATCH' || info.error.code === 'LOADER_MISMATCH') &&
             hostNeedsInstall(selectedInstance, info.host)
@@ -541,12 +695,25 @@ export function LinkPage() {
           }
         }
       } catch (cause) {
-        const details = (cause as { details?: { host?: HostVersionInfo } } | null)?.details
-        const host = details?.host
-        if (host && hostNeedsInstall(selectedInstance, host)) {
-          setPendingHost(host)
+        const err = cause as {
+          code?: string
+          details?: { host?: HostVersionInfo; code?: string; requestId?: string }
+        } | null
+        if (
+          err?.code === 'JOIN_PENDING' &&
+          typeof err.details?.code === 'string' &&
+          typeof err.details.requestId === 'string' &&
+          err.details.host
+        ) {
+          setLobbyPending({ code: err.details.code, requestId: err.details.requestId, host: err.details.host })
+          setLobbyPendingNote(null)
         } else {
-          setActionError(describeError(cause))
+          const host = err?.details?.host
+          if (host && hostNeedsInstall(selectedInstance, host)) {
+            setPendingHost(host)
+          } else {
+            setActionError(describeError(cause))
+          }
         }
       } finally {
         setRole('member')
@@ -748,6 +915,52 @@ export function LinkPage() {
                   {pendingHost ? (
                     <HostMismatchBanner host={pendingHost} onDownload={() => jumpToDownload(pendingHost)} onDismiss={() => setPendingHost(null)} />
                   ) : null}
+                  {room.role === 'host' && lobbyRequests.length > 0 ? (
+                    <Card className="link-card link-lobby-requests">
+                      <div className="room-head">
+                        <div>
+                          <h3>跨网加入申请 <Badge tone="warning">{lobbyRequests.length}</Badge></h3>
+                          <div className="room-head__sub">
+                            {lobbyAutoApprove
+                              ? '已开启自动同意：版本匹配的申请会被大厅直接批准。'
+                              : '来自联机大厅的 6 位房间码加入申请；同意后会向对方发放一次性完整邀请码。'}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="lobby-request-list">
+                        {lobbyRequests.map((request) => (
+                          <div className="lobby-request-row" key={request.id}>
+                            <div className="lobby-request-row__who">
+                              <strong>{request.memberName || '玩家'}</strong>
+                              <span className="muted">
+                                {request.mcVersion} / {request.loader}{request.loaderVersion ? ` ${request.loaderVersion}` : ''}
+                              </span>
+                            </div>
+                            <div className="row gap-8">
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                loading={decidingId === request.id}
+                                disabled={decidingId !== null}
+                                onClick={() => decideJoin(request.id, true)}
+                              >
+                                同意
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="danger-ghost"
+                                loading={decidingId === request.id}
+                                disabled={decidingId !== null}
+                                onClick={() => decideJoin(request.id, false)}
+                              >
+                                拒绝
+                              </Button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </Card>
+                  ) : null}
                   <RoomView room={room} isHost={room.role ? room.role === 'host' : role === 'host'} onCopyTicket={copyInvite} onCopyCode={copyShortCode} onLeave={() => void run(() => backend.link.leave())} onEnter={enterWorld} busy={busy || starting} enterLabel={premium ? '启动游戏并进服' : '启动游戏并进入多人菜单'} publicEndpoint={publicEndpoint} relayCount={relayCount} />
                 </div>
               </>
@@ -830,6 +1043,20 @@ export function LinkPage() {
                     <div className="setting-group__text"><div className="setting-group__title">允许下载并启动联机隧道组件</div><div className="setting-group__desc">EasyTier (LGPL-3.0) 独立进程；需要你的明确同意。</div></div>
                     <div className="setting-control"><Switch checked={consentTunnel} onChange={setConsentTunnel} label="允许联机隧道组件" /></div>
                   </div>
+                  {netSettings.data?.lobbyBaseUrl ? (
+                    <div className="setting-group" style={{ border: 0, padding: '10px 0' }}>
+                      <div className="setting-group__text">
+                        <div className="setting-group__title">自动同意跨网加入请求（不推荐）</div>
+                        <div className="setting-group__desc">
+                          默认关闭：凭 6 位房间码跨网申请加入的人，每次都需要你在房间里点「同意」。
+                          开启后，大厅会自动批准版本匹配的申请并直接发出完整邀请码；请只在受信任的小圈子内使用。
+                        </div>
+                      </div>
+                      <div className="setting-control">
+                        <Switch checked={autoApprove} onChange={setAutoApprove} label="自动同意跨网加入请求" />
+                      </div>
+                    </div>
+                  ) : null}
                   {!instances.data?.length && instances.status === 'ready' ? (
                     <Banner tone="warning" title="还没有可用实例" actions={<Button size="sm" variant="secondary" onClick={() => navigate('/instances')}>管理实例</Button>}>
                       开房需要实例的版本与加载器信息。安装一个版本后再回来。
@@ -843,7 +1070,12 @@ export function LinkPage() {
               ) : (
                 <>
                   <div className="join-form" style={{ marginTop: 16 }}>
-                    <Field label="房间码 / 邀请码" hint="同一局域网：输入 6 位短码（如 ABC123）；跨网：粘贴完整邀请码（以 MCL1. 开头的一整段）">
+                    <Field
+                      label="房间码 / 邀请码"
+                      hint={netSettings.data?.lobbyBaseUrl
+                        ? '同一局域网：6 位短码直接加入；跨网：6 位短码会提交给房主审批（需联机大厅），也可以直接粘贴完整邀请码（MCL1. 开头）'
+                        : '同一局域网：输入 6 位短码（如 ABC123）；跨网：粘贴完整邀请码（以 MCL1. 开头的一整段）'}
+                    >
                       <Input value={invite} onChange={(event) => setInvite(event.target.value)} placeholder="6 位短码（同局域网）或完整 MCL1 邀请码（跨网）" aria-label="房间码或邀请码" />
                     </Field>
                     <Button variant="primary" size="lg" icon="link" onClick={join} loading={busy} disabled={!invite.trim()}>加入房间</Button>
@@ -868,6 +1100,32 @@ export function LinkPage() {
 
               {pendingHost ? (
                 <HostMismatchBanner host={pendingHost} onDownload={() => jumpToDownload(pendingHost)} onDismiss={() => setPendingHost(null)} />
+              ) : null}
+              {lobbyPending ? (
+                <div className="lobby-pending-card">
+                  <div className="lobby-pending-card__head">
+                    <Badge tone="warning" dot>等待房主同意</Badge>
+                    <span className="mono">房间 {lobbyPending.code}</span>
+                  </div>
+                  <div className="lobby-pending-card__body">
+                    已向房主 {lobbyPending.host.name ?? '房主'}（{hostVersionLabel(lobbyPending.host)}）提交加入申请。
+                    房主同意后这里会自动连接；请保持启动器打开。
+                  </div>
+                  {lobbyPendingNote ? <div className="muted">{lobbyPendingNote}</div> : null}
+                  <div className="row gap-8">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon="close"
+                      onClick={() => {
+                        setLobbyPending(null)
+                        setLobbyPendingNote(null)
+                      }}
+                    >
+                      取消等待
+                    </Button>
+                  </div>
+                </div>
               ) : null}
               {actionError ? <div className="nw-inline-error">{actionError.title}：{actionError.detail}</div> : null}
             </Card>

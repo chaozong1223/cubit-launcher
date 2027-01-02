@@ -2,6 +2,8 @@ import crypto from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import os from 'node:os'
 import type {
+  LobbyJoinStatusOutput,
+  LobbyRequestsOutput,
   ManualGuide,
   NetSettings,
   NetSettingsUpdate,
@@ -43,11 +45,18 @@ import {
 import { LinkError } from './ticket'
 import {
   loadNetConfig,
+  normalizeLobbyBaseUrl,
   normalizePublicHost,
   normalizeRelayPeer,
   normalizeRelayPeers,
   saveNetConfig,
 } from './config'
+import {
+  LobbyClient,
+  LobbyError,
+  type LobbyClientLike,
+  type LobbyJoinRequest,
+} from './lobby'
 import { probePublicIpv4, testRelayTcp, type PublicIpResult } from './publicip'
 import { discoverRelayPeers, rankRelayPeers } from './relay-discovery'
 import {
@@ -67,6 +76,9 @@ import type { TunnelHandle, TunnelPort } from './easytier'
 import type { LanWorldsInput, LanWorldsOutput, JoinLanWorldInput } from '@shared/net'
 import { isLoopbackHost, isPrivateIpv4, isWildcardHost } from './args'
 import { normalizeLanTarget, isAllowedLanTargetSync, type NetworkInterfaces } from './target'
+
+/** Lifetime requested from the lobby; the host room itself expires at 12h too. */
+const LOBBY_ROOM_TTL_MS = 12 * 60 * 60 * 1000
 
 /** Structural ports so room.ts can be tested without Electron or real EasyTier. */
 export interface LaunchPort {
@@ -135,6 +147,12 @@ export interface RoomServiceOptions {
   roomAnnounceIntervalMs?: number
   /** How long a LAN short-code join waits for a room announcement. */
   shortCodeDiscoveryTimeoutMs?: number
+  /** Optional Cubit lobby base URL; empty/null disables cross-network 6-digit codes. */
+  lobbyBaseUrl?: string | null
+  /** Test seam: replaces the HTTP lobby client; null disables the lobby. */
+  lobby?: LobbyClientLike | null
+  lobbyPollIntervalMs?: number
+  lobbyHeartbeatIntervalMs?: number
 }
 
 interface JoinTarget {
@@ -175,6 +193,7 @@ export class RoomService {
    * address or the last probe result; see `effectivePublicIp()`.
    */
   private manualPublicIp: string | null = null
+  private lobbyBaseUrl: string | null = null
   private detectedPublicIp: string | null = null
   private probeDetail: string | null = null
   private autoProbe = true
@@ -196,6 +215,19 @@ export class RoomService {
   private closing = false
   private roomTimer: NodeJS.Timeout | null = null
   private worldPoll: NodeJS.Timeout | null = null
+  private lobby: LobbyClientLike | null = null
+  private readonly lobbyPollIntervalMs: number
+  private readonly lobbyHeartbeatIntervalMs: number
+  private lobbyRegistration: {
+    secret: string
+    autoApprove: boolean
+    expiresAt: number
+  } | null = null
+  private lobbyHostCode: string | null = null
+  private lobbyPendingRequests: LobbyJoinRequest[] = []
+  private lobbyHeartbeatTimer: NodeJS.Timeout | null = null
+  private lobbyPollTimer: NodeJS.Timeout | null = null
+  private lobbyPolling = false
   private readonly discovery: LanWorldDiscovery
   private readonly announcer: RoomAnnouncer
   private readonly discoverRoom: (
@@ -255,6 +287,15 @@ export class RoomService {
           port: this.roomDiscoveryPort,
           log: lookupOptions.log,
         }))
+    this.lobbyBaseUrl = normalizeLobbyBaseUrl(options.lobbyBaseUrl ?? null)
+    this.lobbyPollIntervalMs = options.lobbyPollIntervalMs ?? 1_000
+    this.lobbyHeartbeatIntervalMs = options.lobbyHeartbeatIntervalMs ?? 25_000
+    this.lobby =
+      options.lobby !== undefined
+        ? options.lobby
+        : this.lobbyBaseUrl
+          ? new LobbyClient({ baseUrl: this.lobbyBaseUrl })
+          : null
   }
 
   status(): RoomInfo | null {
@@ -283,6 +324,7 @@ export class RoomService {
     instanceId: string
     transport: 'lan' | 'auto'
     consentTunnel: boolean
+    autoApprove?: boolean
   }): Promise<RoomInfo> {
     if (this.role) {
       if (this.role === 'member' && this.state === 'error') {
@@ -362,6 +404,7 @@ export class RoomService {
       this.roomTimer = setTimeout(() => { void this.leave() }, 12 * 60 * 60 * 1000)
       this.roomTimer.unref?.()
       this.emit()
+      void this.startLobbyHost(input.autoApprove === true)
       return this.snapshot()
     } catch (error) {
       await this.cleanupHost()
@@ -453,6 +496,7 @@ export class RoomService {
       this.roomTimer = setTimeout(() => { void this.leave() }, 12 * 60 * 60 * 1000)
       this.roomTimer.unref?.()
       this.emit()
+      void this.startLobbyHost(input.autoApprove === true)
       return this.snapshot()
     } catch (error) {
       await this.cleanupHost()
@@ -483,6 +527,359 @@ export class RoomService {
     }
   }
 
+  // ---------- lobby (cross-network 6-digit codes) ----------
+
+  /**
+   * Best-effort registration of the host room with the optional lobby.
+   * The lobby only brokers a room summary, approvals and the signed ticket;
+   * a lobby failure never breaks the local/LAN room.
+   */
+  private async startLobbyHost(autoApprove: boolean): Promise<void> {
+    const lobby = this.lobby
+    const identity = this.identity
+    const issued = this.ticket
+    if (!lobby || !identity || !issued) return
+    await this.stopLobbyHost(true)
+    if (this.role !== 'host' || this.identity !== identity) return
+    const code = identity.code
+    const secret = crypto.randomBytes(24).toString('base64url')
+    const secretHash = crypto.createHash('sha256').update(secret).digest('hex')
+    const expiresAt = this.now() + LOBBY_ROOM_TTL_MS
+    try {
+      await lobby.registerRoom({
+        code,
+        registrationSecretHash: secretHash,
+        ticket: issued.ticket,
+        hostName: identity.hostName,
+        mcVersion: identity.mc.version,
+        loader: identity.mc.loader,
+        ...(identity.mc.loaderVersion ? { loaderVersion: identity.mc.loaderVersion } : {}),
+        maxMembers: this.maxMembers,
+        autoApprove,
+        expiresAt,
+      })
+    } catch (error) {
+      const mapped = this.mapLobbyError(error)
+      this.options.log.warn('lobby registration skipped', {
+        code: mapped.code,
+        message: mapped.message,
+      })
+      return
+    }
+    // The host may have left or created another room while registration was
+    // in flight: do not leave a stale code behind in the lobby.
+    if (this.role !== 'host' || this.identity !== identity) {
+      try {
+        await lobby.closeRoom(code, secret)
+      } catch {
+        // the lobby expires it on its own
+      }
+      return
+    }
+    this.lobbyHostCode = code
+    this.lobbyRegistration = { secret, autoApprove, expiresAt }
+    this.lobbyPendingRequests = []
+    this.lobbyHeartbeatTimer = setInterval(() => {
+      void this.lobbyHeartbeat()
+    }, this.lobbyHeartbeatIntervalMs)
+    this.lobbyHeartbeatTimer.unref?.()
+    this.lobbyPollTimer = setInterval(() => {
+      void this.pollLobbyRequests()
+    }, this.lobbyPollIntervalMs)
+    this.lobbyPollTimer.unref?.()
+    this.options.log.info('lobby room registered', { code, autoApprove })
+  }
+
+  private async stopLobbyHost(close: boolean): Promise<void> {
+    if (this.lobbyHeartbeatTimer) clearInterval(this.lobbyHeartbeatTimer)
+    if (this.lobbyPollTimer) clearInterval(this.lobbyPollTimer)
+    this.lobbyHeartbeatTimer = null
+    this.lobbyPollTimer = null
+    this.lobbyPolling = false
+    const registration = this.lobbyRegistration
+    const code = this.lobbyHostCode
+    const hadRequests = this.lobbyPendingRequests.length > 0
+    this.lobbyRegistration = null
+    this.lobbyHostCode = null
+    this.lobbyPendingRequests = []
+    if (hadRequests) this.fire('lobbyRequests', { requests: [], autoApprove: false })
+    if (!close || !registration || !code || !this.lobby) return
+    try {
+      await this.lobby.closeRoom(code, registration.secret)
+    } catch {
+      // best effort: the lobby expires the room by itself
+    }
+  }
+
+  private async lobbyHeartbeat(): Promise<void> {
+    const lobby = this.lobby
+    const registration = this.lobbyRegistration
+    const code = this.lobbyHostCode
+    if (!lobby || !registration || !code) return
+    try {
+      const remainingMs = (this.ticket?.payload.exp ?? 0) * 1000 - this.now()
+      if (remainingMs < 180_000 && this.identity) {
+        this.ticket = this.issueCurrentTicket()
+      }
+      const expiresAt = this.now() + LOBBY_ROOM_TTL_MS
+      await lobby.heartbeat(code, registration.secret, {
+        ticket: this.ticket?.ticket,
+        expiresAt,
+      })
+      if (this.lobbyRegistration === registration) registration.expiresAt = expiresAt
+    } catch (error) {
+      const mapped = this.mapLobbyError(error)
+      this.options.log.warn('lobby heartbeat failed', {
+        code: mapped.code,
+        message: mapped.message,
+      })
+      if (['ROOM_NOT_FOUND', 'ROOM_CLOSED', 'AUTH_FAILED'].includes(mapped.code)) {
+        // The lobby forgot this room; the local room stays usable over LAN and
+        // full tickets, so only the lobby registration is dropped.
+        await this.stopLobbyHost(false)
+      }
+    }
+  }
+
+  private async pollLobbyRequests(): Promise<void> {
+    const lobby = this.lobby
+    const registration = this.lobbyRegistration
+    const code = this.lobbyHostCode
+    if (!lobby || !registration || !code || this.lobbyPolling) return
+    this.lobbyPolling = true
+    try {
+      const result = await lobby.listRequests(code, registration.secret)
+      if (this.lobbyRegistration !== registration) return
+      const changed = JSON.stringify(result.requests) !== JSON.stringify(this.lobbyPendingRequests)
+      this.lobbyPendingRequests = result.requests
+      if (changed) {
+        this.fire('lobbyRequests', {
+          requests: result.requests,
+          autoApprove: registration.autoApprove,
+        })
+      }
+    } catch (error) {
+      const mapped = this.mapLobbyError(error)
+      this.options.log.warn('lobby request poll failed', {
+        code: mapped.code,
+        message: mapped.message,
+      })
+      if (['ROOM_NOT_FOUND', 'ROOM_CLOSED', 'AUTH_FAILED'].includes(mapped.code)) {
+        await this.stopLobbyHost(false)
+      }
+    } finally {
+      this.lobbyPolling = false
+    }
+  }
+
+  lobbyRequests(): LobbyRequestsOutput {
+    return {
+      requests: [...this.lobbyPendingRequests],
+      autoApprove: this.lobbyRegistration?.autoApprove ?? false,
+    }
+  }
+
+  async approveJoin(input: { requestId: string; approve: boolean }): Promise<{ ok: boolean }> {
+    const lobby = this.lobby
+    const registration = this.lobbyRegistration
+    const code = this.lobbyHostCode
+    if (!lobby || !registration || !code) {
+      throw new LinkError(
+        'LOBBY_UNAVAILABLE',
+        '当前房间未注册到联机大厅，无法审批跨网加入请求',
+      )
+    }
+    try {
+      await lobby.decideRequest(code, registration.secret, input.requestId, input.approve)
+    } catch (error) {
+      throw this.mapLobbyError(error)
+    }
+    if (this.lobbyRegistration === registration) {
+      this.lobbyPendingRequests = this.lobbyPendingRequests.filter(
+        (request) => request.id !== input.requestId,
+      )
+      this.fire('lobbyRequests', {
+        requests: this.lobbyPendingRequests,
+        autoApprove: registration.autoApprove,
+      })
+    }
+    void this.pollLobbyRequests()
+    return { ok: true }
+  }
+
+  async lobbyJoinStatus(input: {
+    code: string
+    requestId: string
+  }): Promise<LobbyJoinStatusOutput> {
+    const lobby = this.lobby
+    if (!lobby) throw new LinkError('LOBBY_UNAVAILABLE')
+    try {
+      const result = await lobby.joinStatus(input.code.trim().toUpperCase(), input.requestId)
+      const output: LobbyJoinStatusOutput = { state: result.state }
+      if (result.ticket) output.ticket = result.ticket
+      if (result.reason) output.reason = result.reason
+      return output
+    } catch (error) {
+      throw this.mapLobbyError(error, 'JOIN_EXPIRED')
+    }
+  }
+
+  /** Map a lobby HTTP failure onto the link error vocabulary the UI knows. */
+  private mapLobbyError(
+    error: unknown,
+    fallbackCode: LinkError['code'] = 'LOBBY_UNAVAILABLE',
+  ): LinkError {
+    if (error instanceof LinkError) return error
+    if (!(error instanceof LobbyError)) {
+      return new LinkError(fallbackCode, messageOf(error), { retryable: true })
+    }
+    const details: Record<string, unknown> = { ...(error.details ?? {}) }
+    if (error.host) details.host = error.host
+    if (error.retryAfterMs !== undefined) details.retryAfterMs = error.retryAfterMs
+    const withDetails = (code: LinkError['code'], retryable: boolean): LinkError =>
+      new LinkError(code, error.message, {
+        retryable,
+        ...(Object.keys(details).length > 0 ? { details } : {}),
+      })
+    switch (error.code) {
+      case 'ROOM_NOT_FOUND':
+        return withDetails('ROOM_NOT_FOUND', false)
+      case 'ROOM_CLOSED':
+        return withDetails('ROOM_CLOSED', false)
+      case 'ROOM_FULL':
+        return withDetails('ROOM_FULL', false)
+      case 'VERSION_MISMATCH':
+        return withDetails('VERSION_MISMATCH', false)
+      case 'LOADER_MISMATCH':
+        return withDetails('LOADER_MISMATCH', false)
+      case 'LOBBY_RATE_LIMITED':
+        return withDetails('LOBBY_RATE_LIMITED', true)
+      case 'REQUEST_NOT_FOUND':
+        return withDetails(fallbackCode === 'JOIN_EXPIRED' ? 'JOIN_EXPIRED' : fallbackCode, false)
+      case 'REQUEST_ALREADY_DECIDED':
+        return withDetails('JOIN_EXPIRED', false)
+      case 'AUTH_FAILED':
+        return withDetails('AUTH_FAILED', false)
+      case 'CODE_TAKEN':
+      case 'BAD_REQUEST':
+      case 'BODY_TOO_LARGE':
+      case 'LOBBY_UNAVAILABLE':
+        return withDetails(fallbackCode, true)
+      default:
+        return withDetails(fallbackCode, error.status === 0 || error.status >= 500)
+    }
+  }
+
+  /**
+   * Join a six-character code through the lobby: resolve the public summary,
+   * ask the host for approval, then dial the full ticket handed back.
+   */
+  private async joinViaLobby(code: string, instanceId: string | null): Promise<RoomInfo> {
+    const lobby = this.lobby
+    if (!lobby) throw new LinkError('LOBBY_UNAVAILABLE')
+    // joinByCode marked the member as failed; reset for the lobby attempt.
+    this.role = 'member'
+    this.state = 'connecting'
+    this.closing = false
+    this.error = null
+    this.transport = 'none'
+    this.reconnectAttempts = 0
+    this.members = []
+    this.world = { port: null, state: 'pending', address: null }
+    this.tunnelState = 'idle'
+    this.tunnelHandle = null
+    this.memberControl = null
+    this.localWorldPort = null
+    this.localControlPort = null
+    this.joinTarget = null
+    this.memberEndpoint = null
+    this.worldForwardReady = false
+    this.manual = null
+    this.tunnelFailure = null
+    this.identity = null
+    this.parsed = null
+    this.ticket = null
+    this.shortCode = code
+    this.shortHost = null
+    this.instanceId = instanceId
+    this.emit()
+
+    const local = instanceId ? this.lookupInstance(instanceId) : null
+    try {
+      const summary = await lobby.resolve(code)
+      this.shortHost = {
+        name: summary.hostName,
+        mcVersion: summary.mcVersion,
+        loader: summary.loader,
+        ...(summary.loaderVersion ? { loaderVersion: summary.loaderVersion } : {}),
+      }
+      this.assertMcCompatible(
+        {
+          version: summary.mcVersion,
+          loader: summary.loader,
+          loaderVersion: summary.loaderVersion ?? null,
+        },
+        instanceId,
+      )
+      const requested = await lobby.join(code, {
+        memberName: '玩家',
+        mcVersion: local?.mcVersion ?? summary.mcVersion,
+        loader: local?.loader ?? summary.loader,
+        ...(local?.loaderVersion ?? summary.loaderVersion
+          ? { loaderVersion: local?.loaderVersion ?? summary.loaderVersion }
+          : {}),
+      })
+      if (requested.state === 'approved' && requested.ticket) {
+        this.options.log.info('lobby approved join immediately', { code })
+        await this.leave()
+        return await this.join({ ticket: requested.ticket, instanceId })
+      }
+      const host = {
+        name: summary.hostName,
+        mcVersion: summary.mcVersion,
+        loader: summary.loader,
+        ...(summary.loaderVersion ? { loaderVersion: summary.loaderVersion } : {}),
+      }
+      // Pending: leave the room state neutral so the UI can show a waiting
+      // card and retry/connect once the host approves.
+      this.resetPendingMember(code)
+      throw new LinkError('JOIN_PENDING', '已提交加入申请，等待房主同意', {
+        retryable: true,
+        details: { code, requestId: requested.requestId, host },
+      })
+    } catch (error) {
+      if (error instanceof LinkError && error.code === 'JOIN_PENDING') throw error
+      const mapped = this.mapLobbyError(error)
+      this.resetPendingMember(null)
+      throw mapped
+    }
+  }
+
+  private resetPendingMember(keepCode: string | null): void {
+    this.role = null
+    this.state = 'idle'
+    this.transport = 'none'
+    this.error = null
+    this.members = []
+    this.memberControl = null
+    this.tunnelHandle = null
+    this.tunnelState = 'idle'
+    this.world = { port: null, state: 'pending', address: null }
+    this.localWorldPort = null
+    this.localControlPort = null
+    this.joinTarget = null
+    this.memberEndpoint = null
+    this.ticket = null
+    this.parsed = null
+    this.identity = null
+    this.instanceId = null
+    this.manual = null
+    this.tunnelFailure = null
+    this.shortCode = keepCode
+    this.shortHost = null
+    this.emit()
+  }
+
   async join(input: { ticket: string; instanceId: string | null }): Promise<RoomInfo> {
     if (this.role) {
       if (this.role === 'member' && this.state === 'error') {
@@ -494,7 +891,17 @@ export class RoomService {
     // A six-character code is a LAN-only discovery key (shortcode.ts). Remote
     // joins must present the signed MCL1 ticket, which carries the random key.
     const shortCode = normalizeShortCode(input.ticket)
-    if (shortCode) return this.joinByCode({ code: shortCode, instanceId: input.instanceId })
+    if (shortCode) {
+      try {
+        return await this.joinByCode({ code: shortCode, instanceId: input.instanceId })
+      } catch (error) {
+        const link = toLinkError(error, 'ROOM_NOT_FOUND')
+        if (link.code === 'INVITE_INCOMPLETE' && this.lobby) {
+          return await this.joinViaLobby(shortCode, input.instanceId)
+        }
+        throw error
+      }
+    }
     this.role = 'member'
     this.state = 'connecting'
     this.closing = false
@@ -1121,6 +1528,7 @@ export class RoomService {
       publicRelays: this.publicRelays,
       forceRelay: this.forceRelay,
       stunType: this.stunType,
+      lobbyBaseUrl: this.lobbyBaseUrl,
     }
   }
 
@@ -1148,6 +1556,21 @@ export class RoomService {
     if (input.autoProbe !== undefined) next.autoProbe = input.autoProbe
     if (input.publicRelays !== undefined) next.publicRelays = input.publicRelays === true
     if (input.forceRelay !== undefined) next.forceRelay = input.forceRelay === true
+    if (input.lobbyBaseUrl !== undefined) {
+      const raw = input.lobbyBaseUrl.trim()
+      if (raw.length === 0) {
+        next.lobbyBaseUrl = null
+      } else {
+        const normalized = normalizeLobbyBaseUrl(raw)
+        if (!normalized) {
+          throw new LinkError(
+            'INVITE_INVALID',
+            '大厅地址需为 https:// 开头的公网地址（本机演示允许 http://127.0.0.1:端口）',
+          )
+        }
+        next.lobbyBaseUrl = normalized
+      }
+    }
     if (input.relayPeers !== undefined) {
       const peers: string[] = []
       for (const raw of input.relayPeers) {
@@ -1168,6 +1591,17 @@ export class RoomService {
     this.forceRelay = next.forceRelay
     this.configuredRelayPeers = [...next.relayPeers]
     this.relayPeers = [...next.relayPeers]
+    const lobbyChanged = next.lobbyBaseUrl !== this.lobbyBaseUrl
+    this.lobbyBaseUrl = next.lobbyBaseUrl
+    if (lobbyChanged) {
+      // Close the old registration on the previous lobby before swapping the
+      // client; the running room keeps working but must be re-created to
+      // register with the new lobby.
+      await this.stopLobbyHost(true)
+      if (this.options.lobby === undefined) {
+        this.lobby = this.lobbyBaseUrl ? new LobbyClient({ baseUrl: this.lobbyBaseUrl }) : null
+      }
+    }
     if (this.publicRelays && this.role === 'host' && this.tunnelState === 'up') {
       await this.refreshRelayPeers()
     }
@@ -1729,6 +2163,7 @@ export class RoomService {
   private async cleanupHost(): Promise<void> {
     this.stopWorldPoll()
     this.announcer.stop()
+    await this.stopLobbyHost(true)
     if (this.roomTimer) clearTimeout(this.roomTimer)
     this.roomTimer = null
     for (const unsubscribe of this.launchUnsubscribers.splice(0)) unsubscribe()

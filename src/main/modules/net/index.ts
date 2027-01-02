@@ -41,6 +41,7 @@ export function register(ctx: ModuleContext): void {
     autoProbe: config.autoProbe,
     publicRelays: config.publicRelays,
     forceRelay: config.forceRelay,
+    lobbyBaseUrl: config.lobbyBaseUrl,
   })
 
   publishService(moduleId, service)
