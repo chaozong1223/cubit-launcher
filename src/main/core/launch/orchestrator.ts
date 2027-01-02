@@ -979,6 +979,7 @@ export class LaunchOrchestrator extends EventEmitter {
       exitCode: null,
       durationMs: null,
       reportReady: false,
+      menuReady: false,
     }
     this.sessions.set(handle.sessionId, {
       instanceId: prepared.instance.id,
@@ -989,6 +990,25 @@ export class LaunchOrchestrator extends EventEmitter {
     this.statusByInstance.set(prepared.instance.id, running)
     this.emitStatus(running)
     this.emitStage(prepared.instance.id, 'spawn', `pid ${handle.pid ?? 'unknown'}`)
+
+    handle.onMenu(() => {
+      const current = this.statusByInstance.get(prepared.instance.id)
+      if (
+        !current ||
+        current.state !== 'running' ||
+        current.sessionId !== handle.sessionId ||
+        current.menuReady
+      ) {
+        return
+      }
+      const ready: LaunchStatus = { ...current, menuReady: true }
+      this.statusByInstance.set(prepared.instance.id, ready)
+      this.emitStatus(ready)
+      this.logger.info('game main menu reached', {
+        instanceId: prepared.instance.id,
+        sessionId: handle.sessionId,
+      })
+    })
 
     handle.onLine((line) => {
       this.emit('output', { sessionId: handle.sessionId, line: line.text, stream: line.stream })
@@ -1012,6 +1032,7 @@ export class LaunchOrchestrator extends EventEmitter {
           exitCode: null,
           durationMs: 0,
           reportReady: true,
+          menuReady: false,
         }
         this.statusByInstance.set(prepared.instance.id, status)
         this.sessions.delete(handle.sessionId)
@@ -1065,6 +1086,7 @@ export class LaunchOrchestrator extends EventEmitter {
       exitCode: exit.exitCode,
       durationMs: exit.durationMs,
       reportReady: reportReadyForClassification(exit.classification),
+      menuReady: exit.sawMenu,
     }
     this.statusByInstance.set(instanceId, status)
     this.sessions.delete(handle.sessionId)

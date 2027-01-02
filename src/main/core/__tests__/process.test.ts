@@ -130,6 +130,39 @@ describe('startLaunchProcess', () => {
     expect(result.log).toContain('classification=killed')
   })
 
+  it('notifies menu listeners once when the main-menu marker appears', async () => {
+    const root = tempRoot()
+    const handle = startLaunchProcess({
+      sessionId: 'menu',
+      instanceId: 'i',
+      javaPath: process.execPath,
+      argv: [
+        '-e',
+        'console.log("loading"); setTimeout(() => console.log("[Render thread/INFO] Sound engine started"), 40); setTimeout(() => process.exit(0), 140)',
+      ],
+      cwd: root,
+      env: { ...process.env },
+      logFile: path.join(root, 'menu.log'),
+      encoding: 'utf-8',
+      fs: nodeFsPort(),
+      ports: nodeProcessPort(),
+      menuMarker: 'Sound engine started',
+    })
+    let hits = 0
+    handle.onMenu(() => {
+      hits += 1
+    })
+    const exit = await handle.waitForExit()
+    expect(hits).toBe(1)
+    expect(exit.sawMenu).toBe(true)
+    // Registering after the marker was observed still reports readiness once.
+    let lateHits = 0
+    handle.onMenu(() => {
+      lateHits += 1
+    })
+    expect(lateHits).toBe(1)
+  })
+
   it('reports a missing Java executable as PROCESS.SPAWN_FAILED', async () => {
     const root = tempRoot()
     const handle = startLaunchProcess({

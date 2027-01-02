@@ -64,6 +64,8 @@ export const LaunchStatusSchema = z.object({
   exitCode: z.number().int().nullable(),
   durationMs: z.number().int().nullable(),
   reportReady: z.boolean(),
+  /** True once the game log printed the main-menu marker (Sound engine started). */
+  menuReady: z.boolean().optional(),
 })
 export type LaunchStatus = z.infer<typeof LaunchStatusSchema>
 
@@ -143,6 +145,7 @@ export const contract = defineContract({
         sessionId: z.string().nullable(),
         startedAt: z.number().int().nullable(),
         exitCode: z.number().int().nullable(),
+        menuReady: z.boolean().optional(),
       }),
     },
     stage: {

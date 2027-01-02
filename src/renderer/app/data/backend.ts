@@ -642,6 +642,7 @@ export type LaunchStatusEvent = {
   sessionId: string | null
   startedAt: number | null
   exitCode: number | null
+  menuReady?: boolean
 }
 
 export type LaunchStageEvent = {

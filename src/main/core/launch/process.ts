@@ -61,6 +61,8 @@ export interface LaunchProcessHandle {
   waitForExit(): Promise<LaunchExit>
   stop(): Promise<void>
   onLine(listener: (line: LaunchLine) => void): () => void
+  /** Fires once when the main-menu marker appears (immediately if already seen). */
+  onMenu(listener: () => void): () => void
   writeStdin(text: string): void
   isRunning(): boolean
 }
@@ -160,6 +162,7 @@ export function startLaunchProcess(options: StartLaunchProcessOptions): LaunchPr
   const now = options.now ?? Date.now
   const marker = options.menuMarker ?? 'Sound engine started'
   const listeners = new Set<(line: LaunchLine) => void>()
+  const menuListeners = new Set<() => void>()
   const ring: string[] = []
   let sawMenu = false
   let killedByUser = false
@@ -177,7 +180,16 @@ export function startLaunchProcess(options: StartLaunchProcessOptions): LaunchPr
     const line: LaunchLine = { stream, text, at }
     ring.push(text)
     if (ring.length > RING_SIZE) ring.shift()
-    if (text.includes(marker)) sawMenu = true
+    if (!sawMenu && text.includes(marker)) {
+      sawMenu = true
+      for (const listener of menuListeners) {
+        try {
+          listener()
+        } catch {
+          /* listener errors are isolated */
+        }
+      }
+    }
     for (const listener of listeners) {
       try {
         listener(line)
@@ -362,6 +374,18 @@ export function startLaunchProcess(options: StartLaunchProcessOptions): LaunchPr
     onLine(listener) {
       listeners.add(listener)
       return () => listeners.delete(listener)
+    },
+    onMenu(listener) {
+      if (sawMenu) {
+        try {
+          listener()
+        } catch {
+          /* listener errors are isolated */
+        }
+        return () => undefined
+      }
+      menuListeners.add(listener)
+      return () => menuListeners.delete(listener)
     },
     writeStdin(text) {
       try {

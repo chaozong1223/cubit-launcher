@@ -269,6 +269,7 @@ function Hero({ instance, onChanged }: { instance: InstanceSummary; onChanged?: 
   const [live, setLive] = useState<LaunchState | null>(null)
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [stopping, setStopping] = useState(false)
+  const [menuReady, setMenuReady] = useState(false)
   const [exitInfo, setExitInfo] = useState<ExitInfo | null>(null)
   const [detailOpen, setDetailOpen] = useState(false)
   const state: LaunchUiState = flow === 'checking' || flow === 'starting'
@@ -285,6 +286,7 @@ function Hero({ instance, onChanged }: { instance: InstanceSummary; onChanged?: 
     setExitInfo({ exitCode, durationMs: report?.durationMs ?? null, classification })
     setSessionId(null)
     setStopping(false)
+    setMenuReady(false)
     if (!report) {
       setLive(exitCode === 0 ? 'exited' : 'crashed')
       if (exitCode === 0) {
@@ -342,13 +344,16 @@ function Hero({ instance, onChanged }: { instance: InstanceSummary; onChanged?: 
           setFlow('running')
           setStopping(false)
           setStage(null)
+          setMenuReady(Boolean(event.menuReady))
         } else if (event.state === 'precheck' || event.state === 'java' || event.state === 'args' || event.state === 'spawning') {
           setFlow((current) => current === 'running' || current === 'failed' || current === 'stopping' ? current : 'starting')
         } else if (event.state === 'exited') {
           setStopping(false)
+          setMenuReady(false)
           void refreshExit(event.exitCode)
         } else if (event.state === 'crashed') {
           setStopping(false)
+          setMenuReady(false)
           setFlow((current) => current === 'stopping' ? 'stopping' : 'failed')
           void refreshExit(event.exitCode)
         }
@@ -383,6 +388,7 @@ function Hero({ instance, onChanged }: { instance: InstanceSummary; onChanged?: 
       setFlow('running')
       setStopping(false)
       setStage(null)
+      setMenuReady(Boolean(current.menuReady))
     } else if (current.state === 'crashed') {
       void refreshExit(current.exitCode)
     } else if (current.state === 'exited') {
@@ -418,7 +424,9 @@ function Hero({ instance, onChanged }: { instance: InstanceSummary; onChanged?: 
     const elapsedSec = startedAt ? Math.max(0, (tick - startedAt) / 1000) : 0
     return Math.min(99, 92 + elapsedSec / 3)
   }, [tick, status.data])
-  const displayPercent = flow === 'running' ? Math.max(launchPercent, runningPercent) : launchPercent
+  const displayPercent = flow === 'running'
+    ? menuReady ? 100 : Math.max(launchPercent, runningPercent)
+    : launchPercent
 
   const currentStepLabel =
     LAUNCH_STEPS.find((step) => step.key === stageKey)?.label ?? '准备启动'
@@ -439,6 +447,7 @@ function Hero({ instance, onChanged }: { instance: InstanceSummary; onChanged?: 
     setDetailOpen(false)
     setExitInfo(null)
     setFlow('checking')
+    setMenuReady(false)
     setStage('检查账户…')
       setStageKey('account')
     try {
@@ -521,6 +530,7 @@ function Hero({ instance, onChanged }: { instance: InstanceSummary; onChanged?: 
         if (current.state === 'running') {
           setFlow('running')
           setStage(null)
+          setMenuReady(Boolean(current.menuReady))
         } else if (current.state === 'crashed' || current.state === 'exited') {
           void refreshExit(current.exitCode)
         } else {
@@ -762,7 +772,7 @@ function Hero({ instance, onChanged }: { instance: InstanceSummary; onChanged?: 
         </div>
         {stopping ? (
           <div className="nw-launch-progress" aria-live="polite"><span className="spinner" />正在结束游戏…等待进程退出事件</div>
-        ) : flow === 'checking' || flow === 'starting' || (flow === 'running' && !stopping) ? (
+        ) : flow === 'checking' || flow === 'starting' || (flow === 'running' && !stopping && !menuReady) ? (
           <div className="launch-progress" aria-live="polite">
             <Progress
               value={displayPercent}
