@@ -408,15 +408,26 @@ export class LoaderHttp {
     let stream: NodeJS.ReadableStream | null = null
 
     try {
+      // BMCLAPI mirror downloads redirect to rotating CDN hosts
+      // (`bmclapiN.sakura.sld.tw`, `bmclapiN.mcsw.io`, ...) that cannot be in a
+      // fixed allowlist. Mirror sources and hash-pinned official downloads may
+      // follow such redirects, but only over HTTPS and never to private hosts.
+      const relaxedRedirects = candidate.source === 'mirror' || Boolean(options.hashPinned)
       for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
         visited.push(current)
         const url = parseUrl(current)
         this.assertScheme(url)
         if (!this.isAllowedHost(url.hostname)) {
-          throw new LoaderError('LOADER.INSTALLER_DOWNLOAD_FAILED', {
-            message: `untrusted installer host: ${url.hostname}`,
-            details: { url: current },
-          })
+          const privateHop =
+            relaxedRedirects &&
+            !hostMatches(url.hostname, this.allowInsecure) &&
+            isPrivateNetworkHost(url.hostname)
+          if (hop === 0 || !relaxedRedirects || privateHop) {
+            throw new LoaderError('LOADER.INSTALLER_DOWNLOAD_FAILED', {
+              message: `untrusted installer host: ${url.hostname}`,
+              details: { url: current },
+            })
+          }
         }
         const response = await this.requestOnce(url, {
           timeoutMs: 30_000,
@@ -429,11 +440,17 @@ export class LoaderHttp {
           // BMCLAPI redirects to university mirrors (cernet/qlu). A mirror
           // download may follow those; official downloads stay strict unless
           // the body is hash-pinned.
-          if (
-            !options.hashPinned &&
-            candidate.source !== 'mirror' &&
-            !this.isAllowedHost(next.hostname)
-          ) {
+          const privateTarget =
+            relaxedRedirects &&
+            !hostMatches(next.hostname, this.allowInsecure) &&
+            isPrivateNetworkHost(next.hostname)
+          if (!relaxedRedirects && !this.isAllowedHost(next.hostname)) {
+            throw new LoaderError('LOADER.INSTALLER_DOWNLOAD_FAILED', {
+              message: `untrusted redirect host: ${next.hostname}`,
+              details: { from: current, to: next.toString() },
+            })
+          }
+          if (privateTarget) {
             throw new LoaderError('LOADER.INSTALLER_DOWNLOAD_FAILED', {
               message: `untrusted redirect host: ${next.hostname}`,
               details: { from: current, to: next.toString() },
