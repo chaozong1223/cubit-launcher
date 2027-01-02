@@ -62,6 +62,15 @@ function targetLabel(instance: InstanceSummary | null): string {
   return `${instance.name} · ${instance.mcVersion ?? '版本未知'} · ${instance.loader.type}`
 }
 
+/** The instance explicitly selected by the user (remembered across pages). */
+function readSelectedInstanceId(): string | null {
+  try {
+    return localStorage.getItem('mcl.global.instanceId')
+  } catch {
+    return null
+  }
+}
+
 function isFolderEntry(file: File, path: string): boolean {
   const ext = extensionOf(path)
   if (ext === '.jar' || ext === '.zip' || ext === '.mrpack') return false
@@ -153,24 +162,26 @@ export function GlobalDropZone() {
     return off
   }, [backend, packJobId])
 
+  // Only an explicitly selected instance (picked on the home page) or the
+  // instance whose detail page is open may receive dropped files. Never fall
+  // back to the first ready instance: without a selection the drop is refused.
+  const savedInstanceId = readSelectedInstanceId()
   const target = useMemo(() => {
     const list = instances.data ?? []
     if (route.name === 'instance' && route.id) {
       const routed = list.find((instance) => instance.id === route.id)
       if (routed) return routed
     }
-    const savedId = localStorage.getItem('mcl.global.instanceId')
-    const saved = savedId ? list.find((instance) => instance.id === savedId) : undefined
-    if (saved) return saved
-    return list.find((instance) => instance.state === 'ready') ?? list[0] ?? null
-  }, [instances.data, route.name, route.id])
+    if (!savedInstanceId) return null
+    return list.find((instance) => instance.id === savedInstanceId) ?? null
+  }, [instances.data, route.name, route.id, savedInstanceId])
 
   const showTargetRequired = useCallback(() => {
     setFeedback({
       tone: 'error',
-      title: '这个文件需要目标实例',
-      detail: '模组、资源包和光影要装进一个实例；整合包会自己创建实例。请先在「实例」页创建或导入一个实例。',
-      action: { label: '去实例页', to: '/instances' },
+      title: '请先选择实例',
+      detail: '模组、资源包、光影和投影只会导入到当前选中的实例。请先在主页的实例列表点击选中一个实例（或打开目标实例页面），再重新拖入；整合包会自己创建新实例，可直接导入。',
+      action: { label: '去主页选择实例', to: '/home' },
     })
   }, [])
 
@@ -612,9 +623,9 @@ export function GlobalDropZone() {
       {/* A small pill while dragging: the old full-screen card blocked the
           whole window just to say "drop here". */}
       {dragging ? (
-        <div className="global-drop-mini" aria-hidden="true">
+        <div className={`global-drop-mini${target ? '' : ' global-drop-mini--warn'}`} aria-hidden="true">
           <SvgIcon name="upload" />
-          <span>松手导入</span>
+          <span>{target ? '松手导入' : '请先选择实例'}</span>
         </div>
       ) : null}
 
@@ -676,7 +687,9 @@ export function GlobalDropZone() {
       ) : null}
 
       {!target && !dragging && !feedback && !unknown && !progress && instances.status === 'ready' ? (
-        <div className="global-drop-hint" aria-hidden="true">拖入 .jar / .zip / .mrpack / .litematic 或 .minecraft 文件夹：整合包会自动创建实例</div>
+        <div className="global-drop-hint" aria-hidden="true">
+          请先在主页实例列表选中一个实例，再拖入 .jar / 资源包 / 光影 / 投影；整合包会自动创建实例，.minecraft 文件夹会切换目录
+        </div>
       ) : null}
     </>
   )
