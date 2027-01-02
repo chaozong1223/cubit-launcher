@@ -179,6 +179,27 @@ export function ModsPanel({ instanceId, kind }: { instanceId: string; kind: ModK
     })
   }
 
+  /** Remove a single file straight from its row (same API as the batch bar). */
+  const removeOne = (file: ModFile) => {
+    if (busy) return
+    if (!window.confirm(`删除${meta.title}「${file.name}」？此操作不可撤销。`)) return
+    void run(async () => {
+      const result = await backend.mods.remove(instanceId, kind, [file.name])
+      if (result.changed.length > 0) {
+        setNotice(`已删除「${file.name}」。`)
+      } else {
+        const failure = result.errors.find((entry) => entry.name === file.name) ?? result.errors[0]
+        setNotice(`未删除「${file.name}」：${failure?.message ?? '文件不存在或已被移除'}`)
+      }
+      setSelected((current) => {
+        if (!current.has(file.name)) return current
+        const next = new Set(current)
+        next.delete(file.name)
+        return next
+      })
+    })
+  }
+
   const importModpack = async () => {
     setImporting(true)
     setError(null)
@@ -340,6 +361,7 @@ export function ModsPanel({ instanceId, kind }: { instanceId: string; kind: ModK
                 <th className="num">大小</th>
                 <th>状态</th>
                 <th aria-label="启用开关" />
+                <th aria-label="操作" />
               </tr>
             </thead>
             <tbody>
@@ -369,6 +391,17 @@ export function ModsPanel({ instanceId, kind }: { instanceId: string; kind: ModK
                   <td className="num">{formatBytes(file.size)}</td>
                   <td><Badge tone={file.enabled ? 'success' : 'outline'}>{file.enabled ? '已启用' : '已禁用'}</Badge></td>
                   <td><Switch checked={file.enabled} onChange={() => toggle(file)} label={`${file.enabled ? '禁用' : '启用'} ${file.name}`} /></td>
+                  <td>
+                    <Button
+                      size="xs"
+                      variant="danger-ghost"
+                      icon="trash"
+                      aria-label={`删除 ${file.name}`}
+                      title={`删除「${file.name}」（不可撤销）`}
+                      disabled={busy}
+                      onClick={() => removeOne(file)}
+                    />
+                  </td>
                 </tr>
               ))}
             </tbody>
